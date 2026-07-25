@@ -23,7 +23,9 @@
 //!
 //! | Feature | Default | Purpose |
 //! | --- | --- | --- |
-//! | `derive` | yes | `JsonMutatorSchema` / `JsonView` proc-macros |
+//! | `derive` | yes | `JsonMutatorSchema` / `JsonView` (structs + externally tagged enums) |
+//! | `serde` | no | `AsJshiftView` Deserialize/Serialize bridge — see the [serde bridge guide](crate::serde_bridge_guide) |
+//! | `axum` | no | `JshiftJson` / `JshiftDoc` extractors |
 //! | `parallel` | no | Rayon-backed parallel list projections on large indexed arrays |
 //! | `dhat-heap` | no | dhat global allocator for `examples/alloc_profile` (local profiling only) |
 //!
@@ -35,11 +37,13 @@
 //! [`project_each`] / [`project_jsonl_write`] (no giant output array).
 //!
 //! ```toml
-//! jshift = { version = "0.6", features = ["derive"] }
+//! jshift = { version = "0.7", features = ["derive"] }
 //! # core only (no proc-macros):
-//! jshift = { version = "0.6", default-features = false }
+//! jshift = { version = "0.7", default-features = false }
+//! # axum extractors / serde bridge:
+//! jshift = { version = "0.7", features = ["axum", "serde"] }
 //! # bulk array project with rayon:
-//! jshift = { version = "0.6", features = ["parallel"] }
+//! jshift = { version = "0.7", features = ["parallel"] }
 //! ```
 //!
 //! Measurement: Criterion (`benches/`), RSS (`scripts/measure_rss.sh`), dhat/heaptrack
@@ -52,11 +56,18 @@
 //! * **Zero-copy reads:** Find values as slices into the raw buffer.
 //! * **In-place mutations:** Safe byte-shifting (including resize) via slice rotations.
 //! * **[`JsonView`] trait:** one protocol surface for typed projections of bytes.
-//! * **Macro-generated schemas:** `#[derive(JsonView)]` / `JsonMutatorSchema`.
+//! * **Macro-generated schemas:** `#[derive(JsonView)]` / `JsonMutatorSchema` (structs +
+//!   nested views, maps, **`#[json(flatten)]`**, **externally tagged enums**).
+//! * **Duplicate keys:** [`DuplicateKeyPolicy`] / [`check_duplicate_keys`] (first / last / error).
 //! * **Typed documents:** [`JsonDoc`] + [`TypedDoc`] / [`TypedDocRef`], [`ViewList`] /
 //!   [`ValueList`], [`NestedView`], [`MapView`], [`RawJson`], exclusive [`TypedMutator`].
 //! * **Collect policies:** [`CollectPolicy`] / [`Collected`] (stream / owned / projected).
 //! * **Build without Value:** [`ObjectBuilder`] / [`JsonWriter`]; [`JsonView::to_schema_bytes`].
+//! * **Enums:** external (default), internal, adjacent, untagged — free functions +
+//!   derive (`#[json(tag)]` / `content` / `untagged`). See [`enums`] and the [API guide](crate::api_guide).
+//! * **Ecosystem bridges (opt-in):** feature `serde` → [`AsJshiftView`]; feature `axum` →
+//!   [`JshiftJson`] / [`JshiftDoc`].
+//! * **When to use what:** [`api_guide`] — ingest vs `JsonView` vs project vs raw land.
 //! * **Batch mutate:** [`MutateOp`] / [`BatchPlan`] / [`apply_ops`]; [`rename_key`],
 //!   [`merge_object_shallow`].
 //! * **Validate:** [`require_paths`], [`deny_unknown_keys`], [`validate_closed`] /
@@ -64,6 +75,9 @@
 //! * **Shared buffers:** [`SharedDocument`] (`Arc<[u8]>`) for read-heavy fan-out.
 //! * **JSONL helpers:** [`json_lines`], [`jsonl_docs`], [`read_jsonl`],
 //!   [`write_jsonl_views`]; array→NDJSON cards via [`project_jsonl_write`].
+//! * **Multi-file / pages:** [`for_each_page_items`], [`for_each_jsonl_multi`],
+//!   incremental [`JsonlDecoder`] (chunked JSONL without merging buffers).
+//!   Live catalog demo: `examples/teefury_ingest_bench` (Shopify pages → listing cards).
 //! * **Field projection:** [`project`] / [`project_paths`] / [`project_jmespath`] /
 //!   [`ProjectPlan`] (keep-list + JMESPath subset → new JSON); streaming
 //!   [`project_each`] for per-row cards without a giant output array.
@@ -133,6 +147,74 @@
 //! # }
 //! ```
 //!
+//! # Enums (external default; also internal / adjacent / untagged)
+//!
+//! ```
+//! # #[cfg(feature = "derive")]
+//! # {
+//! use jshift::JsonView;
+//!
+//! #[derive(Debug, PartialEq, JsonView)]
+//! enum Status {
+//!     Ready,
+//!     #[json(rename = "in_progress")]
+//!     Running,
+//!     Done,
+//! }
+//!
+//! #[derive(Debug, PartialEq, JsonView)]
+//! #[json(tag = "type")]
+//! enum InternalEv {
+//!     Ready,
+//!     Click {
+//!         #[json(path = "x")]
+//!         x: u64,
+//!         #[json(path = "y")]
+//!         y: u64,
+//!     },
+//! }
+//!
+//! assert_eq!(Status::read_from(br#""Ready""#).unwrap(), Status::Ready);
+//! assert_eq!(
+//!     InternalEv::read_from(br#"{"type":"Click","x":1,"y":2}"#).unwrap(),
+//!     InternalEv::Click { x: 1, y: 2 }
+//! );
+//! # }
+//! ```
+//!
+//! Also: `#[json(tag = "t", content = "c")]` (adjacent), `#[json(untagged)]`.
+//! See [`enums`] and [`api_guide`].
+//!
+//! # Byte flatten (0.7 / Track B)
+//! ```
+//! # #[cfg(feature = "derive")]
+//! # {
+//! use jshift::JsonView;
+//!
+//! #[derive(Debug, PartialEq, JsonView)]
+//! struct Meta {
+//!     #[json(path = "created_at")]
+//!     created_at: String,
+//!     #[json(path = "source")]
+//!     source: String,
+//! }
+//!
+//! #[derive(Debug, PartialEq, JsonView)]
+//! struct Event {
+//!     #[json(path = "id")]
+//!     id: u64,
+//!     #[json(flatten)]
+//!     meta: Meta,
+//! }
+//!
+//! let raw = br#"{"id":7,"created_at":"t0","source":"api","noise":true}"#;
+//! let e = Event::read_from(raw).unwrap();
+//! assert_eq!(e.meta.source, "api");
+//! let out = e.to_schema_bytes().unwrap();
+//! assert!(!out.windows(6).any(|w| w == b"\"meta\"")); // flat wire
+//! # }
+//! ```
+//!
 //! # Project: keep-list / JMESPath subset → smaller JSON
 //! ```
 //! use jshift::{project_jmespath, project_paths, ProjectPlan, ProjectStyle};
@@ -198,12 +280,19 @@ mod build;
 mod collect;
 mod convert;
 mod document;
+mod dupe_keys;
+/// Enum tagging free functions and types (also re-exported at crate root).
+pub mod enums;
+/// Product map: which API for which job (ingest, views, project, enums, bridges).
+pub mod api_guide;
 mod error;
+mod flatten;
 mod index;
 mod jsonl;
 mod limits;
 mod map_view;
 mod merge_patch;
+mod multi_json;
 mod mutate;
 mod nested;
 mod path;
@@ -215,16 +304,53 @@ mod validate;
 mod view;
 mod view_list;
 
+#[cfg(feature = "serde")]
+mod serde_bridge;
+#[cfg(feature = "axum")]
+mod axum_ext;
+
+#[cfg(feature = "serde")]
+pub mod serde_bridge_guide;
+
 pub use batch::{apply_ops, set_at, upsert_at, BatchPlan, MutateOp};
 pub use build::{
     array_from_iter, build_array, build_object, object_from_iter, ArrayBuilder, JsonWriter,
     ObjectBuilder,
 };
 pub use collect::{CollectPolicy, Collected};
+pub use enums::{
+    is_external_object_shape, is_external_unit_shape, payload_as_view, peek_external_object,
+    read_adjacent, read_external, read_external_object, read_external_unit, read_internal,
+    read_tag_field, read_untagged, write_adjacent_content, write_adjacent_unit,
+    write_external_object, write_external_unit, write_internal_fields, write_internal_unit,
+    ExternalTag,
+};
+pub use dupe_keys::{
+    check_duplicate_keys, check_duplicate_keys_at, check_duplicate_keys_deep,
+    check_duplicate_keys_path, object_key_wins, validate_unique_keys, validate_unique_keys_at,
+    validate_unique_keys_deep, validate_unique_keys_path, DuplicateKeyPolicy, ObjectKeyReport,
+    ResolvedObjectKey,
+};
+pub use flatten::{
+    append_object_members_raw, merge_field_paths, merge_flatten_object, object_member_count,
+    project_plan_with_flatten, read_flattened, read_flattened_opt, write_flattened,
+    write_flattened_opt,
+};
 pub use limits::{check_depth, check_document, measure_depth, Limits};
-pub use map_view::{IndexedMapView, MapView};
+pub use map_view::{
+    read_btreemap_at, read_hashmap_at, write_btreemap_at, write_hashmap_at, write_map_iter_at,
+    IndexedMapView, MapView,
+};
 pub use merge_patch::{merge_patch, merge_patch_at};
 pub use nested::NestedView;
+
+#[cfg(feature = "serde")]
+pub use serde_bridge::{
+    from_raw_value, from_slice_view, from_str_view, from_value, to_value, AsJshiftView,
+    AsJshiftViewOwned,
+};
+#[cfg(feature = "axum")]
+pub use axum_ext::{JshiftDoc, JshiftJson, JshiftRejection};
 pub use convert::{
     escape_json_key, escape_json_string, from_json_string, write_json_string,
     write_json_string_content, FromJsonSlice, ToJsonBytes,
@@ -252,6 +378,10 @@ pub use jsonl::{
     read_jsonl_indexed, read_line_indexed, write_jsonl_docs, write_jsonl_line, write_jsonl_views,
     JsonLines,
 };
+pub use multi_json::{
+    for_each_jsonl_multi, for_each_jsonl_view_multi, for_each_page_array, for_each_page_doc,
+    for_each_page_item_raw, for_each_page_items, read_jsonl_multi, JsonlDecoder, StreamPos,
+};
 pub use mutate::{
     append_to_array, array_len, delete_index, delete_key, insert_array_element, merge_object_shallow,
     mutate_value, mutate_value_checked, prepend_to_array, rename_key, upsert_at_path,
@@ -274,7 +404,8 @@ pub use project::{project_indexed_parallel, project_object_fields_parallel, proj
 pub use scan::find_value;
 pub use view::{
     build_schema_bytes, from_jshift_bytes, project_as_view, project_view_collect, project_view_each,
-    read_view, write_view, JsonView,
+    read_view, read_view_at, read_view_at_opt, write_view, write_view_at, write_view_at_closed,
+    write_view_at_closed_opt, write_view_at_open, write_view_at_opt, JsonView,
 };
 
 #[cfg(feature = "derive")]
@@ -1017,6 +1148,340 @@ mod tests {
         require_paths(&json, &["new", "keep", "extra"]).unwrap();
         validate_closed(&json, &["new", "keep", "extra"]).unwrap();
         assert!(validate_closed(&json, &["new", "keep"]).is_err());
+    }
+
+    #[cfg(feature = "derive")]
+    #[test]
+    fn test_derive_nested_view_and_map() {
+        use std::collections::{BTreeMap, HashMap};
+
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Meta {
+            #[json(path = "rank")]
+            rank: u64,
+            #[json(path = "sku")]
+            sku: String,
+        }
+
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Product {
+            #[json(path = "id")]
+            id: u64,
+            #[json(path = "meta")]
+            meta: Meta,
+            #[json(path = "scores")]
+            scores: HashMap<String, u64>,
+            #[json(path = "labels")]
+            labels: BTreeMap<String, String>,
+        }
+
+        let raw = br#"{"id":9,"meta":{"rank":3,"sku":"A1","noise":true},"scores":{"alice":10,"bob":20},"labels":{"env":"prod"},"extra":1}"#;
+        let p = Product::read_from(raw).unwrap();
+        assert_eq!(p.id, 9);
+        assert_eq!(p.meta.rank, 3);
+        assert_eq!(p.meta.sku, "A1");
+        assert_eq!(p.scores.get("bob"), Some(&20));
+        assert_eq!(p.labels.get("env").map(|s| s.as_str()), Some("prod"));
+
+        let schema = p.to_schema_bytes().unwrap();
+        // Nested meta is an object key, not flatten
+        assert!(schema.windows(6).any(|w| w == b"\"meta\""));
+        assert!(schema.windows(8).any(|w| w == b"\"scores\""));
+        assert!(!schema.windows(7).any(|w| w == b"\"extra\""));
+        assert!(!schema.windows(7).any(|w| w == b"\"noise\""));
+
+        let mut buf = raw.to_vec();
+        let updated = Product {
+            id: 9,
+            meta: Meta {
+                rank: 5,
+                sku: "B2".into(),
+            },
+            scores: {
+                let mut m = HashMap::new();
+                m.insert("alice".into(), 11);
+                m
+            },
+            labels: p.labels.clone(),
+        };
+        updated.write_into(&mut buf).unwrap();
+        assert_eq!(find_value(&buf, &parse_path("meta.rank")).unwrap(), b"5");
+        assert!(find_value(&buf, &parse_path("extra")).is_ok()); // open parent preserves
+        // Open nested write: unknown keys inside meta are preserved
+        assert!(find_value(&buf, &parse_path("meta.noise")).is_ok());
+
+        // Closed nested write drops child unknowns
+        write_view_at_closed(&mut buf, &parse_path("meta"), &updated.meta).unwrap();
+        assert!(find_value(&buf, &parse_path("meta.noise")).is_err());
+        assert_eq!(find_value(&buf, &parse_path("meta.rank")).unwrap(), b"5");
+
+        // Optional nested
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Maybe {
+            #[json(path = "id")]
+            id: u64,
+            #[json(path = "meta")]
+            meta: Option<Meta>,
+        }
+        assert!(Maybe::read_from(br#"{"id":1}"#).unwrap().meta.is_none());
+        assert_eq!(
+            Maybe::read_from(br#"{"id":1,"meta":{"rank":1,"sku":"x"}}"#)
+                .unwrap()
+                .meta
+                .unwrap()
+                .sku,
+            "x"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_key_policy() {
+        let bad = br#"{"a":1,"b":2,"a":3}"#;
+        assert!(check_duplicate_keys(bad, DuplicateKeyPolicy::Error).is_err());
+        assert!(validate_unique_keys(bad).is_err());
+
+        let first = check_duplicate_keys(bad, DuplicateKeyPolicy::First).unwrap();
+        assert!(first.has_duplicates);
+        assert_eq!(first.value_span(bad, "a").unwrap(), b"1");
+        assert_eq!(first.get("a").unwrap().occurrences, 2);
+
+        let last = check_duplicate_keys(bad, DuplicateKeyPolicy::Last).unwrap();
+        assert_eq!(last.value_span(bad, "a").unwrap(), b"3");
+
+        let ok = check_duplicate_keys(br#"{"a":1,"b":2}"#, DuplicateKeyPolicy::Error).unwrap();
+        assert!(!ok.has_duplicates);
+        validate_unique_keys(br#"{"a":1,"b":2}"#).unwrap();
+
+        assert!(validate_unique_keys_deep(br#"{"ok":1,"nest":{"x":1,"x":2}}"#).is_err());
+        assert!(matches!(
+            check_duplicate_keys_deep(br#"{}"#, DuplicateKeyPolicy::First),
+            Err(Error::InvalidPath { .. })
+        ));
+    }
+
+    #[cfg(feature = "derive")]
+    #[test]
+    fn test_derive_byte_flatten() {
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Meta {
+            #[json(path = "created_at")]
+            created_at: String,
+            #[json(path = "source")]
+            source: String,
+        }
+
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Event {
+            #[json(path = "id")]
+            id: u64,
+            #[json(flatten)]
+            meta: Meta,
+        }
+
+        let raw = br#"{"id":7,"created_at":"t0","source":"api","noise":true}"#;
+        let e = Event::read_from(raw).unwrap();
+        assert_eq!(e.id, 7);
+        assert_eq!(e.meta.created_at, "t0");
+        assert_eq!(e.meta.source, "api");
+
+        // Open write: update flattened field, preserve noise
+        let mut buf = raw.to_vec();
+        e.meta;
+        let updated = Event {
+            id: 7,
+            meta: Meta {
+                created_at: "t1".into(),
+                source: "web".into(),
+            },
+        };
+        updated.write_into(&mut buf).unwrap();
+        assert_eq!(find_value(&buf, &parse_path("source")).unwrap(), br#""web""#);
+        assert!(find_value(&buf, &parse_path("noise")).is_ok());
+
+        // Schema emit is flat (no nested "meta" object)
+        let schema = updated.to_schema_bytes().unwrap();
+        assert!(schema.windows(4).any(|w| w == b"\"id\""));
+        assert!(schema.windows(8).any(|w| w == b"\"source\""));
+        assert!(!schema.windows(6).any(|w| w == b"\"meta\""));
+        assert!(!schema.windows(7).any(|w| w == b"\"noise\""));
+
+        // Project keep-list includes flattened child paths
+        let projected = Event::project_json(raw).unwrap();
+        assert!(projected.windows(4).any(|w| w == b"\"id\""));
+        assert!(projected.windows(8).any(|w| w == b"\"source\""));
+        assert!(!projected.windows(7).any(|w| w == b"\"noise\""));
+
+        // Option flatten: absent child paths → None
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Maybe {
+            #[json(path = "id")]
+            id: u64,
+            #[json(flatten)]
+            meta: Option<Meta>,
+        }
+        let m = Maybe::read_from(br#"{"id":1}"#).unwrap();
+        assert_eq!(m.id, 1);
+        assert!(m.meta.is_none());
+        let m2 = Maybe::read_from(br#"{"id":1,"source":"x","created_at":"y"}"#).unwrap();
+        assert_eq!(m2.meta.unwrap().source, "x");
+
+        // Dual flatten
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Tags {
+            #[json(path = "env")]
+            env: String,
+        }
+        #[derive(Debug, PartialEq, JsonView)]
+        struct Dual {
+            #[json(path = "id")]
+            id: u64,
+            #[json(flatten)]
+            meta: Meta,
+            #[json(flatten)]
+            tags: Tags,
+        }
+        let d = Dual::read_from(
+            br#"{"id":1,"created_at":"t","source":"s","env":"prod","z":0}"#,
+        )
+        .unwrap();
+        assert_eq!(d.tags.env, "prod");
+        assert_eq!(d.meta.source, "s");
+    }
+
+    #[cfg(feature = "derive")]
+    #[test]
+    fn test_derive_externally_tagged_enums() {
+        #[derive(Debug, PartialEq, JsonView)]
+        enum Status {
+            Ready,
+            #[json(rename = "in_progress")]
+            Running,
+            Done,
+        }
+
+        #[derive(Debug, PartialEq, JsonView)]
+        enum Event {
+            Click {
+                #[json(path = "x")]
+                x: u64,
+                #[json(path = "y")]
+                y: u64,
+            },
+            Id(u64),
+            Note(String),
+        }
+
+        // Unit variants ↔ JSON strings
+        assert_eq!(Status::read_from(br#""Ready""#).unwrap(), Status::Ready);
+        assert_eq!(
+            Status::read_from(br#""in_progress""#).unwrap(),
+            Status::Running
+        );
+        assert_eq!(
+            Status::Done.to_schema_bytes().unwrap(),
+            br#""Done""#
+        );
+        assert!(Status::read_from(br#""Unknown""#).is_err());
+
+        // Struct variant ↔ {"Tag":{...}}
+        let click = Event::read_from(br#"{"Click":{"x":3,"y":4,"noise":true}}"#).unwrap();
+        assert_eq!(click, Event::Click { x: 3, y: 4 });
+        let out = Event::Click { x: 3, y: 4 }.to_schema_bytes().unwrap();
+        assert_eq!(out, br#"{"Click":{"x":3,"y":4}}"#);
+
+        // Newtype variants
+        assert_eq!(
+            Event::read_from(br#"{"Id":42}"#).unwrap(),
+            Event::Id(42)
+        );
+        assert_eq!(
+            Event::Note("hi".into()).to_schema_bytes().unwrap(),
+            br#"{"Note":"hi"}"#
+        );
+
+        // Mixed unit + object shapes on one enum
+        #[derive(Debug, PartialEq, JsonView)]
+        enum Mixed {
+            None,
+            Value(u64),
+        }
+        assert_eq!(Mixed::read_from(br#""None""#).unwrap(), Mixed::None);
+        assert_eq!(
+            Mixed::read_from(br#"{"Value":9}"#).unwrap(),
+            Mixed::Value(9)
+        );
+        assert_eq!(Mixed::None.to_schema_bytes().unwrap(), br#""None""#);
+        assert_eq!(
+            Mixed::Value(1).to_schema_bytes().unwrap(),
+            br#"{"Value":1}"#
+        );
+
+        // Internal / adjacent / untagged
+        #[derive(Debug, PartialEq, JsonView)]
+        #[json(tag = "type")]
+        enum InternalEv {
+            Ready,
+            Click {
+                #[json(path = "x")]
+                x: u64,
+                #[json(path = "y")]
+                y: u64,
+            },
+        }
+        assert_eq!(
+            InternalEv::read_from(br#"{"type":"Ready"}"#).unwrap(),
+            InternalEv::Ready
+        );
+        assert_eq!(
+            InternalEv::read_from(br#"{"type":"Click","x":1,"y":2,"noise":true}"#).unwrap(),
+            InternalEv::Click { x: 1, y: 2 }
+        );
+        assert_eq!(
+            InternalEv::Click { x: 1, y: 2 }.to_schema_bytes().unwrap(),
+            br#"{"type":"Click","x":1,"y":2}"#
+        );
+
+        #[derive(Debug, PartialEq, JsonView)]
+        #[json(tag = "t", content = "c")]
+        enum Adj {
+            Ready,
+            Id(u64),
+            Click {
+                #[json(path = "x")]
+                x: u64,
+            },
+        }
+        assert_eq!(Adj::read_from(br#"{"t":"Ready"}"#).unwrap(), Adj::Ready);
+        assert_eq!(Adj::read_from(br#"{"t":"Id","c":7}"#).unwrap(), Adj::Id(7));
+        assert_eq!(
+            Adj::read_from(br#"{"t":"Click","c":{"x":9}}"#).unwrap(),
+            Adj::Click { x: 9 }
+        );
+        assert_eq!(
+            Adj::Id(7).to_schema_bytes().unwrap(),
+            br#"{"t":"Id","c":7}"#
+        );
+
+        #[derive(Debug, PartialEq, JsonView)]
+        #[json(untagged)]
+        enum Either {
+            N(u64),
+            S(String),
+        }
+        assert_eq!(Either::read_from(br#"3"#).unwrap(), Either::N(3));
+        assert_eq!(
+            Either::read_from(br#""z""#).unwrap(),
+            Either::S("z".into())
+        );
+        assert_eq!(Either::N(3).to_schema_bytes().unwrap(), b"3");
+
+        // Default field name = path when #[json(path)] omitted
+        #[derive(Debug, PartialEq, JsonView)]
+        enum Point {
+            XY { x: i32, y: i32 },
+        }
+        let p = Point::read_from(br#"{"XY":{"x":-1,"y":2}}"#).unwrap();
+        assert_eq!(p, Point::XY { x: -1, y: 2 });
     }
 
     #[test]

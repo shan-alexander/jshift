@@ -30,6 +30,8 @@ Simple mental model:
 - **Mutate**: Edit the same Vec<u8> of raw bytes without making a copy or reading into memory 
 - **Project** (as in field projection): Output new smaller JSON document (or NDJSON lines) efficiently
 - **TypedDoc** (0.5+): hold the buffer, `get::<T>(path)`, stream arrays with `each_*`, exclusive `mutate()` — typed fields without `serde_json::Value`
+- **Enums / bridges / flatten** (0.7+): external / internal / adjacent / untagged enums; `#[json(flatten)]`; optional `serde` / `axum`
+- **API guide:** which surface for ingest vs `JsonView` vs project vs raw land (rustdoc `jshift::api_guide`)
 
 That’s the whole product: peek, patch same buffer, and/or project thinner JSON, without unpacking and reading the whole filing cabinet.
 
@@ -56,9 +58,403 @@ doc.mutate().set("status", "accepted").unwrap();
 assert!(doc.contains("extra").unwrap()); // unknowns preserved
 ```
 
-**0.5–0.6 typed stack:** `ViewList` / `ValueList` (+ `index()`), **`NestedView`** /
+**0.5–0.7 typed stack:** `ViewList` / `ValueList` (+ `index()`), **`NestedView`** /
 **`MapView`** / **`IndexedMapView`**, **`CollectPolicy`** (stream|owned|projected),
-`ObjectBuilder` / `JsonWriter`, **`to_schema_bytes`**, batch mutate, validate, typed JSONL.
+`ObjectBuilder` / `JsonWriter`, **`to_schema_bytes`**, batch mutate, validate, typed JSONL,
+**externally tagged enums**, **`serde` / `axum` bridges**.
+
+### Enums (external / internal / adjacent / untagged)
+
+Byte-level tagging (no `Value`), aligned with serde’s common representations:
+
+| Style | Derive | Example wire |
+| --- | --- | --- |
+| **External** (default) | `#[derive(JsonView)]` | `"Ready"` / `{"Click":{"x":1}}` / `{"Id":7}` |
+| **Internal** | `#[json(tag = "type")]` | `{"type":"Click","x":1}` |
+| **Adjacent** | `#[json(tag = "t", content = "c")]` | `{"t":"Id","c":7}` |
+| **Untagged** | `#[json(untagged)]` | try variants in order |
+
+```rust
+use jshift::JsonView;
+
+#[derive(Debug, PartialEq, JsonView)]
+enum Status {
+    Ready,
+    #[json(rename = "in_progress")]
+    Running,
+}
+
+#[derive(Debug, PartialEq, JsonView)]
+#[json(tag = "type")]
+enum InternalEv {
+    Ready,
+    Click {
+        #[json(path = "x")]
+        x: u64,
+        #[json(path = "y")]
+        y: u64,
+    },
+}
+
+assert_eq!(Status::read_from(br#""in_progress""#).unwrap(), Status::Running);
+assert_eq!(
+    InternalEv::read_from(br#"{"type":"Click","x":1,"y":2}"#).unwrap(),
+    InternalEv::Click { x: 1, y: 2 }
+);
+```
+
+Free functions: `read_external_*`, `read_internal`, `read_adjacent`, `read_untagged`,
+and matching `write_*`. See rustdoc [`jshift::enums`](https://docs.rs/jshift/latest/jshift/enums/index.html)
+and the [API guide](https://docs.rs/jshift/latest/jshift/api_guide/index.html) (when to use what).
+
+### Nested views, maps, and flatten (Track B)
+
+#### Nested `JsonView` fields (serde-like default)
+
+Serde deserializes nested structs as nested objects by default. jshift mirrors that
+on **bytes**: a field whose type is not a built-in scalar / map is a nested
+[`JsonView`] at `path` (`"meta": { … }`), not flattened.
+
+```rust
+use jshift::JsonView;
+
+#[derive(JsonView)]
+struct Meta {
+    #[json(path = "rank")]
+    rank: u64,
+}
+
+#[derive(JsonView)]
+struct Product {
+    #[json(path = "id")]
+    id: u64,
+    #[json(path = "meta")]
+    meta: Meta, // wire: {"id":…,"meta":{"rank":…}} — Meta must #[derive(JsonView)]
+}
+```
+
+| You want… | Attribute / type |
+| --- | --- |
+| Nested object (serde default) | `meta: Meta` with `Meta: JsonView` (auto) |
+| Force nested | `#[json(nested)]` |
+| Spread into parent | `#[json(flatten)]` |
+| Custom scalar newtype (`FromJsonSlice`) | `#[json(from_slice)]` on the field |
+| Built-in scalar | `String`, `u64`, `bool`, … (auto) |
+
+Missing `JsonView` on the nested type is a **compile error** with a diagnostic note
+(not a late runtime surprise). `Option<Meta>`: missing path or JSON `null` → `None`.
+
+**Open vs closed nested write**
+
+| API | Behavior |
+| --- | --- |
+| Parent `write_into` / [`write_view_at`](https://docs.rs/jshift/latest/jshift/fn.write_view_at.html) | **Open**: child `write_into` on the nested span — unknowns **inside** `meta` stay |
+| [`write_view_at_closed`](https://docs.rs/jshift/latest/jshift/fn.write_view_at_closed.html) / `to_schema_bytes` | **Closed**: replace child with schema-only card — unknowns dropped |
+
+```rust
+// open (default for derive write_into)
+write_view_at(&mut buf, &parse_path("meta"), &meta)?;
+// closed card
+write_view_at_closed(&mut buf, &parse_path("meta"), &meta)?;
+```
+
+#### Map fields (`HashMap` / `BTreeMap`)
+
+```rust
+use std::collections::HashMap;
+use jshift::JsonView;
+
+#[derive(JsonView)]
+struct Board {
+    #[json(path = "scores")]
+    scores: HashMap<String, u64>, // wire: {"scores":{"alice":10,"bob":20}}
+}
+```
+
+`V` must implement `FromJsonSlice` (numbers, strings, bools, …). Runtime helpers:
+`MapView`, `read_hashmap_at`, `write_hashmap_at`.
+
+#### Duplicate-key policy
+
+JSON allows repeated keys; jshift path finds use **first match**. Explicit APIs
+never no-op:
+
+```rust
+use jshift::{
+    check_duplicate_keys, validate_unique_keys, validate_unique_keys_deep, DuplicateKeyPolicy,
+};
+
+// Security: reject any repeated key
+validate_unique_keys(json)?;
+validate_unique_keys_deep(json)?; // every nested object
+
+// Resolve: report which value wins (borrowed key spans; no per-key Vec alloc)
+let report = check_duplicate_keys(json, DuplicateKeyPolicy::Last)?;
+if report.has_duplicates {
+    let a = report.get("a").unwrap();
+    let _winning = a.value(json); // or &json[a.value_start..a.value_end]
+}
+// First | Last → ObjectKeyReport<'_>; Error → Err(DuplicateKey) (quote offsets)
+// validate_unique_keys / _deep: light unique-only scan (no report)
+```
+
+### Byte-level flatten (0.7 / Track B)
+
+Serde-style field spreading on **raw buffers** — no nested `"meta":{...}` wrapper,
+no `Value` tree:
+
+```rust
+use jshift::JsonView;
+
+#[derive(JsonView)]
+struct Meta {
+    #[json(path = "created_at")]
+    created_at: String,
+    #[json(path = "source")]
+    source: String,
+}
+
+#[derive(JsonView)]
+struct Event {
+    #[json(path = "id")]
+    id: u64,
+    #[json(flatten)]
+    meta: Meta, // reads/writes created_at + source at parent root
+}
+```
+
+| Operation | Behavior |
+| --- | --- |
+| **Read** | Child `JsonView` decodes from the **same parent object bytes** (open: only named paths) |
+| **Write** | Child `write_into` open-upserts into parent (unknowns preserved) |
+| **Schema emit** | `ObjectBuilder::flatten_object` / `flatten_view` copies **on-wire** key+value spans (no re-escape) |
+| **Project** | Keep-list = parent paths ∪ child `FIELD_PATHS` |
+
+Also: `Option<T>` + flatten (`None` if required child path missing), multiple flattens
+(later fields win on key collision), free helpers `read_flattened` / `write_flattened`.
+
+#### Flatten benches vs `serde(flatten)`
+
+Release timings on a typical developer Linux machine; prefer **ratios** over absolute ns.
+Schema keys (`id`, `created_at`, `source`) are placed **first** in the object (realistic “card then payload” layout).
+
+```bash
+cargo run --release --example flatten_bench --features "derive,serde"
+cargo run --release --example flatten_50mb_bench --features "derive,serde"
+# 50 MiB fixture: benches/data/flatten_50mb.json (gitignored; auto-generated)
+```
+
+**Micro / small-fat objects** (`flatten_bench`)
+
+| Workload | jshift | serde | serde/jshift |
+| :--- | ---: | ---: | ---: |
+| Decode small Event (id + flatten meta) | ~560 ns | ~560 ns | **~1.0×** |
+| Decode on fat (+16 noise + 256 B blob) | **~495 ns** | ~2.8 µs | **~5.7×** |
+| Decode on fat (+64 noise) | **~500 ns** | ~8.0 µs | **~16×** |
+| Decode on fat (+256 noise) | **~560 ns** | ~29 µs | **~51×** |
+| Dual flatten decode (+64 noise) | **~890 ns** | ~7.1 µs | **~8×** |
+| Open mutate `source` on fat (+128 noise) | **~1.1 µs** | ~10 µs | **~9×** |
+| Project thin card vs serde roundtrip | **~1.3 µs** | ~9.0 µs | **~6.7×** |
+| Encode Event (schema / `to_vec`) | ~530 ns | ~140 ns | **~0.3×** *(serde wins)* |
+| `ObjectBuilder::flatten_object` emit | ~200 ns | ~105 ns | **~0.5×** *(serde wins)* |
+
+**~50 MiB single object** (`flatten_50mb_bench`) — same Event shape; ~50 MiB of noise strings after the schema keys
+
+| Workload | jshift | serde | serde/jshift |
+| :--- | ---: | ---: | ---: |
+| Decode Event (keys first) | **~0.5–1 µs** | ~32 ms | **~30 000–60 000×** |
+| In-place `write_into` (owned buffer, **keep noise**) | **~1 µs** | ~32 ms | **~30 000×** |
+| Project thin card vs serde roundtrip | **~1.5 µs** | ~18 ms | **~12 000×** |
+| Clone body + mutate | ~50–70 ms *(memcpy)* | ~24 ms | **~0.3×** * |
+| Encode card only (not 50 MiB) | ~330 ns | ~100 ns | **~0.3×** *(serde wins)* |
+
+\*Clone+mutate: jshift keeps the full **~50 MiB** (noise preserved). Serde `from_slice` → change → `to_vec` rebuilds a **~59 B** card and **drops all noise** — faster wall clock, different product. Pure `Vec` clone of 50 MiB is ~50 ms on this machine (often the whole “clone + mutate” cost).
+
+##### Interpretation
+
+| You care about… | Winner | Why |
+| :--- | :--- | :--- |
+| Tiny pure JSON (few KB, no junk) | **Tie / slight serde** | Full parse is already cheap; flatten visitors are thin |
+| Fat / multi‑MB docs with unknown fields | **jshift** | Path scan stops after named keys; cost stays ~µs while serde tokenizes the whole buffer |
+| Open patch (change `source`, forward rest) | **jshift** | In-place splice; unknowns never materialised |
+| Closed emit of a small card from a Rust value | **serde** | Serializer is optimized for tiny graphs; jshift schema emit is competitive but not the win path |
+| “Clone the HTTP body then patch” | **Depends** | Memcpy of 50 MiB (~50 ms) dominates jshift; serde can look faster only by **throwing away** the body on re-serialize |
+
+**Scaling story:** decode cost for jshift stayed ~**0.5–1 µs** from a few-KB fat object through **50 MiB** when schema keys are early. Serde grew from ~µs to **~32 ms**. That is the same selective-path law as TypedDoc sparse `get` — flatten does not break it.
+
+**Fairness caveats**
+
+1. Schema-first layout favors early exit; keys-last would force jshift to skip more of the object (still no tree, still no string materialisation of noise).
+2. Serde “mutate” on 50 MiB is not open-document: the re-encoded output is ~59 B, not 50 MiB.
+3. Numbers are one machine / release build; re-run the examples above on your hardware.
+
+### Ecosystem bridges (0.7)
+
+```toml
+jshift = { version = "0.7", features = ["derive", "serde", "axum"] }
+```
+
+| Feature | API | Role |
+| --- | --- | --- |
+| `serde` | `AsJshiftView<T>` (`&RawValue`, zero-copy `from_str`/`from_slice`), `AsJshiftViewOwned` (`Box` for readers), `from_value` / `to_value` | Gradual migration; sparse path decode without a `Value` domain type |
+| `axum` | `JshiftJson<T>`, `JshiftDoc` | Body → `JsonView` / `TypedDoc` without `serde_json::Value`; open/closed response |
+
+**Serde bridge guide (rustdoc):** [`jshift::serde_bridge_guide`](https://docs.rs/jshift/latest/jshift/serde_bridge_guide/index.html) (feature `serde`) — why the bridge exists, best practices, benches vs native serde, and side-by-side code.
+
+### Multi-file JSON / JSONL (paginated APIs, shards, chunks)
+
+Stream **records across many buffers** without merging into one `Value` or one mega-string:
+
+| Workload | API |
+| --- | --- |
+| Many JSONL shards | [`for_each_jsonl_multi`](https://docs.rs/jshift/latest/jshift/fn.for_each_jsonl_multi.html) / [`for_each_jsonl_view_multi`](https://docs.rs/jshift/latest/jshift/fn.for_each_jsonl_view_multi.html) |
+| Chunked download (split mid-line) | [`JsonlDecoder`](https://docs.rs/jshift/latest/jshift/struct.JsonlDecoder.html) |
+| Paginated `{"items":[…]}` pages | [`for_each_page_items`](https://docs.rs/jshift/latest/jshift/fn.for_each_page_items.html) |
+| Root array per page | [`for_each_page_array`](https://docs.rs/jshift/latest/jshift/fn.for_each_page_array.html) |
+| One object per page/file | [`for_each_page_doc`](https://docs.rs/jshift/latest/jshift/fn.for_each_page_doc.html) |
+
+```rust
+use jshift::{for_each_page_items, JsonView};
+
+#[derive(JsonView)]
+struct Row {
+    #[json(path = "id")]
+    id: u64,
+}
+
+// page1.json, page2.json, …
+for_each_page_items::<Row, _, _, _>([p1, p2], "items", |pos, row| {
+    // pos.source_index = page, pos.record_index = item within page
+    Ok(())
+})?;
+```
+
+#### Bench vs serde (`multi_json_bench`)
+
+```bash
+cargo run --release --example multi_json_bench --features derive
+```
+
+| Workload | jshift | serde | serde/jshift |
+| :--- | ---: | ---: | ---: |
+| Pages sparse `each_get` id (10k rows, ~3 MiB, 256 B blob) | ~8.5 ms | ~7.3 ms | **~0.9×** *(serde wins)* |
+| Multi JSONL sparse id (8k lines, ~2.4 MiB) | **~2.9 ms** | ~6.8 ms | **~2.4×** |
+| Chunked JSONL 4 KiB feeds (3k lines) | **~1.1 ms** | ~2.3 ms | **~2.0×** |
+
+**Interpretation:** On **moderate paginated pages**, serde’s full-page `Deserialize` is highly optimized and can edge out per-row path views when every row is visited. **Sharded / chunked JSONL** favors jshift (sparse path decode per line, no whole-page struct materialization). Product wins beyond raw ns: no buffer merge, [`StreamPos`](https://docs.rs/jshift/latest/jshift/struct.StreamPos.html) provenance, open docs, and `JsonlDecoder` for incremental feeds.
+
+#### Live TeeFury catalog ingest (`teefury_ingest_bench`)
+
+Real Shopify `products.json` — GET [teefury.com/products.json?page=1](https://teefury.com/products.json?page=1) … **page 10**, project **listing cards** (id / title / handle / vendor / product_type) and drop `body_html` + all `variants` / `images` / `options`.
+
+```bash
+# HTTP fetch pages 1–10 → benches/data/ (gitignored), then CPU bench:
+cargo run --release --example teefury_ingest_bench --features derive
+# Offline (fixtures already present):
+TEEFURY_OFFLINE=1 cargo run --release --example teefury_ingest_bench --features derive
+```
+
+| Workload (300 products, ~3.6 MiB / 10 pages) | jshift | serde | serde/jshift |
+| :--- | ---: | ---: | ---: |
+| `ProductCard` `JsonView` vs serde **sparse** card | ~8.8 ms | ~4.1 ms | **~0.5×** *(serde wins typed card)* |
+| `ProductCard` vs serde **full** product (variants/images as `Value`) | **~8.8 ms** | ~29 ms | **~3.4×** |
+| `ProductCard` vs serde `Value` + field index | **~8.8 ms** | ~29 ms | **~3.3×** |
+| `ProjectPlan` emit card arrays vs serde full tree | **~4.9 ms** | ~29 ms | **~6×** |
+| JMESPath project cards (+fold) vs serde map→JSON | ~4.7 ms | ~4.3 ms | **~0.9×** *(wash)* |
+
+**Payload:** card JSON / NDJSON ≈ **1.2%** of the raw catalog pages (~43 KiB from ~3.6 MiB).
+
+**How to read this:** If the pipeline already deserializes the **whole** Shopify product (or a `Value` tree) “just in case,” switching to a sparse jshift card or `ProjectPlan` is a clear win on this corpus. If you already have a **minimal** serde struct with only card fields, serde’s single-pass `Deserialize` is hard to beat for pure decode — jshift still wins on **no DOM**, multi-page streaming without merge, open docs, and byte-level project emit. Numbers are one Linux release build; re-run the example on your machine.
+
+#### When does ingestion want **edge decode**?
+
+Edge decode = extract typed fields (and/or project) **before/while** landing—not “only dump bytes.”
+
+| Prefer edge decode when… | Prefer raw / delayed decode when… |
+| --- | --- |
+| Hot path needs fields (filter, route, trade) before land finishes | Archive / compliance “exact wire bytes” is the only goal |
+| Bronze/stage is **schema-on-write** (Parquet/Arrow rows) and you accept that tax at the edge | Bronze is true raw JSON and silver has spare CPU |
+| You must **drop** most of the payload (PII, fat variants) for storage $ | Schema is unstable; you reprocess raw often |
+| Dedupe / tenant routing needs `id` / `account` at the collector | Feed is already binary / Arrow / Flight |
+
+**jshift** = nested JSON still on the wire: sparse paths + **raw element spans** for a `raw_json` column without a `Value` tree. **Arrow/Parquet** = columnar stage after you have rows.
+
+#### Bronze land: true raw vs Arrow IPC (`bronze_land_bench`)
+
+```bash
+cargo run --release --example bronze_land_bench --features derive
+```
+
+Disk+fsync is usually **I/O bound** (raw ≈ Arrow payload). Product-row IPC always includes a **`raw_json`** column in the corrected paths. Prefer **`each_with` + `find_value`** over `JsonView` for ingest (see note below).
+
+#### JSON → Parquet stage tables S/M/L (`json_parquet_stage_bench`)
+
+Throughput architecture probe: synthetic Shopify-shaped pages (fat `body_html` / variants), **always** stage schema  
+`page, id, title, handle, vendor, product_type, raw_json` (full product JSON).
+
+```bash
+cargo run --release --example json_parquet_stage_bench --features derive
+```
+
+| Path (memory → Snappy Parquet) | small ~14 KiB | medium ~367 KiB | large ~6.5 MiB | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| jshift span+find (5 fields+raw) | ~80 MiB/s | ~220 MiB/s | **~260 MiB/s** | preferred jshift; 5× object scans |
+| jshift early id+title+raw | faster | ~+5% | **~+13%** | stops before fat body |
+| jshift raw_json spans only | fastest jshift | **~+30%** | **~+18%** | row-per-product JSON, no field decode |
+| serde RawValue + re-parse card | ~+10% | **~+35%** | **~+30%** | two passes; tight tokenizer |
+| serde sparse + **FAKE** raw_json | fast | **~3×** | **~8×** | **not** full fidelity (drops variants) |
+| serde `Value` DOM | slower | slower | ~parity | tree tax |
+
+**Why serde often beats jshift on “5 listing fields + raw”:**  
+Serde’s single-pass `Deserialize` is extremely optimized. jshift’s public `find_value` **restarts** the object scan per key (no multi-key single-pass API yet). That is an honest limit—not “jshift is bad at JSON.” jshift still wins the **product** axes: open docs, raw **spans without DOM**, early-exit sparse reads, project-without-tree, in-place mutate. `JsonView` is the ergonomic API; **`each_with` + static `PathSegment`s** is the ingest API.
+
+**Architecture takeaway for max throughput to Parquet stage:**  
+1. Decide if stage needs **true** `raw_json` (full product) or projected columns only.  
+2. If true raw + few columns: jshift span walk is competitive and DOM-free; serde RawValue is often slightly faster today.  
+3. If you drop fidelity (FAKE raw), anything “sparse-only” looks faster—don’t confuse that with bronze quality.  
+4. True raw `.json` land remains cheapest when silver does the Parquet convert later.
+
+```rust
+// Axum handler (feature = "axum")
+// Return the extractor so retained body is open-written (unknowns kept).
+async fn create(mut req: JshiftJson<CreateUser>) -> JshiftJson<CreateUser> {
+    req.value.email = req.value.email.to_lowercase();
+    req
+}
+// Closed card (no body): JshiftJson::closed(CreateUser { ... })
+```
+
+Example: `cargo run --example axum_jshift --features "axum,derive"`.
+
+### v0.7 benches (enums + bridges)
+
+```bash
+cargo run --release --example v07_ecosystem_bench --features "derive,serde"
+```
+
+Release timings on a typical developer machine (Linux); prefer ratios over absolute ns.
+
+| Workload | jshift | serde | serde/jshift |
+| :--- | ---: | ---: | ---: |
+| Unit enum decode (`"in_progress"`) | ~36 ns | ~38 ns | **~1.1×** |
+| Struct-variant decode (`Click` + noise) | ~194 ns | ~131 ns | **~0.7×** *(serde wins tiny)* |
+| Newtype enum decode `{"Id":42}` | ~52 ns | ~42 ns | **~0.8×** |
+| Mixed unit\|object dispatch (pair) | ~71 ns | ~79 ns | **~1.1×** |
+| Sparse card on fat object (id+title) | **~141 ns** | ~378 ns | **~2.7×** |
+| …vs full fat struct deserialize | **~141 ns** | ~741 ns | **~5.3×** |
+| …vs `Value` + index | **~141 ns** | ~1.5 µs | **~10×** |
+| `AsJshiftView` sparse via `from_str` | ~448 ns | ~378 ns | **~0.8×** *(bridge tax)* |
+| Schema emit 2-field card | ~85 ns | ~76 ns | **~0.9×** |
+| Unit / newtype **encode** | ~47–54 ns | ~24–31 ns | **~0.5–0.6×** *(serde wins)* |
+| Flatten decode fat (+256 noise) | **~560 ns** | ~29 µs | **~51×** — see [flatten table](#flatten-benches-vs-serdeflatten) |
+
+**How to read this**
+
+* Tiny external enums are a wash (or slight serde win) — both paths are already thin.
+* **Sparse views on fat JSON** remain jshift’s win (same story as 0.5–0.6).
+* `AsJshiftView` pays a `RawValue` boundary; use native `JsonView::read_from` or `JshiftJson` when you control the stack.
+* Axum `JshiftJson` is body buffer + `read_from` (same cost class as sparse decode once bytes are in RAM) — not micro-benched as HTTP.
+* Flatten details: `cargo run --release --example flatten_bench --features "derive,serde"`.
 
 ---
 
@@ -644,9 +1040,11 @@ A common pattern in platform / integration teams looks like this:
 **Rule of thumb**
 
 * “Filter, add tags, or rewrite `status` on every JSONL line” → **jshift**.
-* “Deserialize into `struct Request { … }` with dozens of fields and nested enums” → **serde**.
+* “Deserialize into `struct Request { … }` with dozens of fields and nested untagged enums” → **serde** (or jshift + hand paths until more enum encodings land).
 * “Gateway: inspect `headers.x-request-id`, maybe set `status`, forward body” → **jshift**.
 * “Partial view struct (`ListingCard { id, title }`) over a fat catalog object” → **`JsonView`**.
+* “Axum handler that only needs a few fields of the body” → **`JshiftJson<T: JsonView>`** (feature `axum`).
+* “Must plug into a serde-only API for a while” → **`AsJshiftView<T>`** (feature `serde`).
 
 **In other words:** choose by *how much of the document becomes your domain model*. If the answer is “almost all of it, with types and invariants,” serde wins. If the answer is “a few paths, then forward or slim the bytes,” jshift wins. Many production systems can benefit from both: jshift on the wire edge, serde inside the application core.
 

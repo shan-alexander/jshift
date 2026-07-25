@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-07-22
+
+Ecosystem bridges, full enum tagging styles, multi-file JSON, and product API guide.
+
+### Added
+- **API guide** (`jshift::api_guide`): when to use path/`each_with` vs `JsonView`
+  vs project vs raw land vs bridges; Arrow/Parquet hand-off (rows = your builders).
+- **Feature `serde`:** [`AsJshiftView<T>`] Deserialize via borrowed `&RawValue`
+  (**zero-copy** for `from_str` / `from_slice`) + `JsonView::read_from`;
+  Serialize via schema bytes; [`AsJshiftViewOwned`] for `Box<RawValue>` /
+  `from_reader`; `from_value` / `to_value` / `from_raw_value` / `from_slice_view`.
+- **Feature `axum`:** [`JshiftJson<T>`] / [`JshiftDoc`] `FromRequest` +
+  `IntoResponse`; `JshiftJson` retains request body and **open**-writes on
+  response (unknowns kept); `JshiftJson::new`/`closed` for schema-only cards;
+  [`JshiftRejection`] JSON errors (415 / 400 / 422); case-insensitive
+  `application/json` and `*+json`. Example: `examples/axum_jshift.rs`.
+- **Externally tagged enums:** zero-copy tag hot path (`ExternalTag::tag_cow`);
+  trailing-junk rejection; `read_external` mixed dispatch;
+  `read_external_unit` / `peek_external_object` / `read_external_object` /
+  `write_external_*` / `payload_as_view` / shape helpers.
+- **Internal / adjacent / untagged enums:** free functions `read_internal` /
+  `write_internal_*`, `read_adjacent` / `write_adjacent_*`, `read_untagged`,
+  `read_tag_field`; derive `#[json(tag = "…")]` (internal),
+  `#[json(tag, content)]` (adjacent), `#[json(untagged)]`.
+- **`#[derive(JsonView)]` on enums:** unit → JSON string; newtype/struct →
+  `{"Tag":payload}`; `#[json(rename = "...")]` on variants; mixed unit+object
+  via `read_external`; flat top-level field keys.
+- **Byte-level `#[json(flatten)]`:** child `JsonView` spreads into parent object
+  (read same buffer / open write_into / schema emit via raw member copy);
+  `ObjectBuilder::flatten_object` / `flatten_view`; `read_flattened` /
+  `write_flattened` / `project_plan_with_flatten`; `Option` + multi-flatten.
+- **Nested `JsonView` fields:** auto (or `#[json(nested)]`) at path —
+  `{"meta":{…}}`; `read_view_at` / `write_view_at` / `Option` + null.
+- **Map fields:** `HashMap`/`BTreeMap<String, V>` in derive; `MapView::collect_hashmap`,
+  `read_hashmap_at` / `write_hashmap_at`.
+- **Duplicate-key policy:** `DuplicateKeyPolicy` { First, Last, Error };
+  First/Last return borrowed [`ObjectKeyReport`] (zero per-key `Vec` alloc;
+  first/last spans only); Error + `validate_unique_keys` / `_deep` use a light
+  unique-only scan; `object_key_wins` single-pass; `DuplicateKey` quote offsets.
+- **Nested field ergonomics:** serde-like auto nested `JsonView`;
+  `#[json(from_slice)]` for custom scalars; `JsonView` `on_unimplemented` diagnostic.
+- **Open nested write:** `write_view_at` / derive `write_into` open-merge into the
+  child span (preserve nested unknowns); `write_view_at_closed` for schema replace.
+- **UI tests:** `tests/ui` trybuild for nested-missing-`JsonView` compile fail.
+- **Multi-file / multi-page JSON:** `StreamPos`, `JsonlDecoder` (chunked JSONL),
+  `for_each_jsonl_multi` / `for_each_jsonl_view_multi` / `read_jsonl_multi`,
+  `for_each_page_items` / `for_each_page_array` / `for_each_page_doc` /
+  `for_each_page_item_raw`; example `multi_json_bench` vs serde.
+- **Live TeeFury ingest bench:** `examples/teefury_ingest_bench.rs` — GET
+  `products.json?page=1..=10`, project listing cards (no variants) vs serde;
+  README + `multi_json` rustdoc (≈3–6× vs full product tree; cards ~1.2% size).
+- **Bronze land bench:** `examples/bronze_land_bench.rs` — pages 2–3 multi-file
+  true raw (jshift-held) vs Arrow IPC WAL (payload + product rows + `raw_json`);
+  body-in-RAM → write+fsync (dev-dep `arrow`).
+- **JSON→Parquet stage bench:** `examples/json_parquet_stage_bench.rs` — small /
+  medium / large synthetic catalogs; always `raw_json` column; jshift span/early/raw
+  vs serde RawValue / Value / fake-raw trap (dev-dep `parquet`).
+- **Bench:** `examples/v07_ecosystem_bench.rs`, `examples/flatten_bench.rs`,
+  `examples/flatten_50mb_bench.rs` (~50 MiB flatten vs serde); README tables.
+
+### Docs
+- README: enum tagging table, multi-file / TeeFury / bronze / Parquet benches,
+  “when to use what” pointers to `jshift::api_guide`.
+
+### Notes
+- Prefer native `JshiftJson` / `JsonView::read_from` over `AsJshiftView` when
+  you control the stack (bridge has a RawValue tax on tiny payloads).
+- Publish order: `jshift-derive` 0.7.0 first, then `jshift` 0.7.0.
+
 ## [0.6.0] - 2026-07-22
 
 Typed-bytes epic: collections without a DOM, schema emit, merge patch, limits.
@@ -294,7 +363,8 @@ are intentionally not patch-compatible.
 - Initial release: path-selective find/mutate on raw JSON bytes, object/array CRUD,
   `ToJsonBytes` / `FromJsonSlice`, and `#[derive(JsonMutatorSchema)]`.
 
-[Unreleased]: https://github.com/shan-alexander/jshift/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/shan-alexander/jshift/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/shan-alexander/jshift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/shan-alexander/jshift/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/shan-alexander/jshift/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/shan-alexander/jshift/compare/v0.4.1...v0.4.2

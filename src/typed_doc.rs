@@ -747,6 +747,24 @@ impl TypedDoc {
         self.bytes
     }
 
+    /// Scan the root object for duplicate keys ([`crate::DuplicateKeyPolicy`]).
+    ///
+    /// First/Last return a borrowed [`crate::ObjectKeyReport`]; Error rejects repeats.
+    /// Key slices in the report borrow from this document’s buffer.
+    #[inline]
+    pub fn check_duplicate_keys(
+        &self,
+        policy: crate::DuplicateKeyPolicy,
+    ) -> Result<crate::ObjectKeyReport<'_>, Error> {
+        crate::check_duplicate_keys(self.as_bytes(), policy)
+    }
+
+    /// Reject any duplicate key on the root object (security shorthand).
+    #[inline]
+    pub fn validate_unique_keys(&self) -> Result<(), Error> {
+        crate::validate_unique_keys(self.as_bytes())
+    }
+
     /// Mutable access to the buffer (invalidates external indexes; prefer
     /// [`mutate`](Self::mutate) for path ops).
     #[inline]

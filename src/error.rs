@@ -70,6 +70,18 @@ pub enum Error {
         /// Observed value.
         found: usize,
     },
+    /// Object contained a repeated key under [`crate::DuplicateKeyPolicy::Error`].
+    ///
+    /// `first_pos` and `pos` are absolute byte offsets of the **opening `"`** of
+    /// the first and duplicate key strings (not value starts).
+    DuplicateKey {
+        /// On-wire key text between quotes (decoded lossily for display).
+        key: String,
+        /// Opening-quote offset of the first occurrence.
+        first_pos: usize,
+        /// Opening-quote offset of the duplicate occurrence.
+        pos: usize,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -116,6 +128,14 @@ impl std::fmt::Display for Error {
                 limit,
                 found,
             } => write!(f, "Limit exceeded ({kind}): limit {limit}, found {found}"),
+            Error::DuplicateKey {
+                key,
+                first_pos,
+                pos,
+            } => write!(
+                f,
+                "Duplicate object key '{key}' at pos {pos} (first at {first_pos})"
+            ),
         }
     }
 }

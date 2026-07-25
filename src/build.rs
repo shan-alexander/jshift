@@ -431,6 +431,32 @@ impl ObjectBuilder {
         self
     }
 
+    /// Spread members of a JSON **object** into this builder (byte-level flatten).
+    ///
+    /// Copies on-wire keys and value spans from `object_json` — no re-escape /
+    /// re-encode. Used for `#[json(flatten)]` schema emit and hand-built cards.
+    ///
+    /// ```
+    /// use jshift::ObjectBuilder;
+    ///
+    /// let b = ObjectBuilder::new()
+    ///     .field("id", &1u64)
+    ///     .flatten_object(br#"{"source":"api","n":2}"#)
+    ///     .unwrap();
+    /// assert_eq!(b.finish(), br#"{"id":1,"source":"api","n":2}"#);
+    /// ```
+    pub fn flatten_object(mut self, object_json: &[u8]) -> Result<Self, Error> {
+        crate::flatten::append_object_members_raw(&mut self.buf, &mut self.first, object_json)?;
+        Ok(self)
+    }
+
+    /// Flatten a [`crate::JsonView`] by emitting its schema object members here.
+    #[inline]
+    pub fn flatten_view<T: crate::JsonView>(self, view: &T) -> Result<Self, Error> {
+        let bytes = view.to_schema_bytes()?;
+        self.flatten_object(&bytes)
+    }
+
     /// Append `"key": null`.
     pub fn null_field(mut self, key: &str) -> Self {
         self.sep();

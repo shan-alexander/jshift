@@ -129,7 +129,7 @@ impl<'a, T: JsonView> ViewList<'a, T> {
         Ok(())
     }
 
-    /// For each element, open a [`NestedView`] and run `f` (one array walk).
+    /// For each element, open a [`crate::NestedView`] and run `f` (one array walk).
     ///
     /// Prefer this over `get(i)` + nest when scanning the whole list.
     pub fn each_nested<F>(&self, mut f: F) -> Result<(), Error>

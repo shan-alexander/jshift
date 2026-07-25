@@ -1,6 +1,6 @@
 [package]
 name = "jshift"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Shan Alexander Newton"]
@@ -13,7 +13,6 @@ readme = "README.md"
 keywords = ["json", "typed", "in-place", "mutator", "zero-copy"]
 categories = ["parser-implementations", "data-structures"]
 exclude = [
-    "/docs/",
     "/target/",
     "/fuzz/",
     "/.archive/",
@@ -23,21 +22,33 @@ exclude = [
     "/benches/data/",
 ]
 
+# Include guides on docs.rs (also shipped in the crate package).
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = ["derive"]
-# Proc-macro schemas: JsonMutatorSchema / JsonView derive.
+# Proc-macro schemas: JsonMutatorSchema / JsonView derive (structs + externally tagged enums).
 derive = ["dep:jshift-derive"]
 # Parallel list projections (rayon) for large indexed arrays — still 100% safe Rust.
 parallel = ["dep:rayon"]
+# Serde Deserialize/Serialize bridge via AsJshiftView (gradual migration).
+serde = ["dep:serde", "dep:serde_json"]
+# Axum extractors: JshiftJson / JshiftDoc (body → JsonView / TypedDoc).
+axum = ["dep:axum"]
 # In-process heap profiling for `examples/alloc_profile` (writes dhat-heap.json).
-# Not for production: replaces the global allocator in that example only.
 dhat-heap = ["dep:dhat"]
 
 [dependencies]
 memchr = "2.7"
-jshift-derive = { version = "0.6.0", path = "./jshift-derive", optional = true }
+jshift-derive = { version = "0.7.0", path = "./jshift-derive", optional = true }
 rayon = { version = "1.8", optional = true }
 dhat = { version = "0.3", optional = true }
+serde = { version = "1.0", optional = true }
+# raw_value: AsJshiftView zero-copy &RawValue / Box<RawValue> bridge
+serde_json = { version = "1.0", optional = true, features = ["raw_value"] }
+axum = { version = "0.8", optional = true, default-features = false, features = ["json", "tokio"] }
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -46,6 +57,14 @@ criterion = "0.5"
 rayon = "1.8"
 gjson = "0.8"
 sonic-rs = "0.5"
+axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
+tokio = { version = "1", features = ["macros", "rt", "net"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+trybuild = "1.0"
+# Optional land / stage benches (bronze_land_bench, json_parquet_stage_bench).
+arrow = { version = "53", default-features = false, features = ["ipc"] }
+parquet = { version = "53", default-features = false, features = ["arrow", "snap"] }
 
 [[bench]]
 name = "json_benchmark"
@@ -54,6 +73,38 @@ harness = false
 [[bench]]
 name = "project_benchmark"
 harness = false
+
+[[example]]
+name = "axum_jshift"
+required-features = ["axum", "derive"]
+
+[[example]]
+name = "v07_ecosystem_bench"
+required-features = ["derive", "serde"]
+
+[[example]]
+name = "flatten_bench"
+required-features = ["derive", "serde"]
+
+[[example]]
+name = "flatten_50mb_bench"
+required-features = ["derive", "serde"]
+
+[[example]]
+name = "multi_json_bench"
+required-features = ["derive"]
+
+[[example]]
+name = "teefury_ingest_bench"
+required-features = ["derive"]
+
+[[example]]
+name = "bronze_land_bench"
+required-features = ["derive"]
+
+[[example]]
+name = "json_parquet_stage_bench"
+required-features = ["derive"]
 
 [workspace]
 members = ["jshift-derive"]

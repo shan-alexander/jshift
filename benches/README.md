@@ -140,6 +140,13 @@ cargo test --test teefury_project -- --nocapture
 
 Fixtures are gitignored. Without them, `teefury_project` tests **skip** (CI stays green offline).
 
+**Ingest bench (pages 1–10 → listing cards vs serde):**
+
+```bash
+cargo run --release --example teefury_ingest_bench --features derive
+# or: TEEFURY_OFFLINE=1 … after fixtures exist
+```
+
 Example measured on a quiet machine (live API, sizes vary):
 
 | Workload | Input | Output | Notes |
@@ -147,6 +154,7 @@ Example measured on a quiet machine (live API, sizes vary):
 | Path keep-list (variants/images/ids) | ~386 KiB p1 | ~73 KiB (~19%) | nested `products[]` wrapper kept |
 | JMESPath listing cards | ~386 KiB p1 | ~7.6 KiB | `products[*].{id,title,handle,price,image}` |
 | JMESPath cards ×4 pages | ~1.9 MiB | ~15 KiB | 120 product cards |
+| Ingest cards ×10 pages | ~3.6 MiB | ~43 KiB (~1.2%) | vs serde full product tree **~3–6×** |
 
 ### Other large dumps
 

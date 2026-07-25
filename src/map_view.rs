@@ -162,6 +162,24 @@ impl<'a, T: FromJsonSlice> MapView<'a, T> {
         })
     }
 
+    /// Materialize as `std::collections::HashMap<String, T>`.
+    pub fn collect_hashmap(&self) -> Result<std::collections::HashMap<String, T>, Error> {
+        let mut out = std::collections::HashMap::new();
+        for (k, v) in self.collect_owned()? {
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    /// Materialize as `std::collections::BTreeMap<String, T>`.
+    pub fn collect_btreemap(&self) -> Result<std::collections::BTreeMap<String, T>, Error> {
+        let mut out = std::collections::BTreeMap::new();
+        for (k, v) in self.collect_owned()? {
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
     /// Materialize as `Vec<(String, T)>` (owned keys; collect policy: owned).
     pub fn collect_owned(&self) -> Result<Vec<(String, T)>, Error> {
         let mut out = Vec::new();
@@ -261,6 +279,72 @@ impl<'a, T: FromJsonSlice> IndexedMapView<'a, T> {
     pub fn contains(&self, key: &str) -> bool {
         self.get_raw(key).is_ok()
     }
+}
+
+/// Read `HashMap<String, T>` from the JSON **object** at `path`.
+///
+/// Single object walk → owned map. Prefer [`MapView`] when you only need
+/// lookups/iteration without allocating the full table.
+///
+/// # Errors
+///
+/// [`Error::PathNotFound`], type mismatch if the value is not an object, or
+/// value decode failures for `T`.
+pub fn read_hashmap_at<T: FromJsonSlice>(
+    json: &[u8],
+    path: &[crate::path::PathSegment],
+) -> Result<std::collections::HashMap<String, T>, Error> {
+    let (s, e) = find_value_offsets(json, path)?;
+    MapView::<T>::from_object_bytes(&json[s..e])?.collect_hashmap()
+}
+
+/// Read `BTreeMap<String, T>` from the JSON **object** at `path`.
+///
+/// Sorted keys; same error model as [`read_hashmap_at`].
+pub fn read_btreemap_at<T: FromJsonSlice>(
+    json: &[u8],
+    path: &[crate::path::PathSegment],
+) -> Result<std::collections::BTreeMap<String, T>, Error> {
+    let (s, e) = find_value_offsets(json, path)?;
+    MapView::<T>::from_object_bytes(&json[s..e])?.collect_btreemap()
+}
+
+/// Encode a string-key map as a JSON object and **replace** the value at `path`.
+///
+/// This is a closed map write (full object replace), not a per-key open merge.
+pub fn write_map_iter_at<'a, T, I>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    iter: I,
+) -> Result<(), Error>
+where
+    T: crate::ToJsonBytes + 'a,
+    I: IntoIterator<Item = (&'a str, &'a T)>,
+{
+    use crate::build::ObjectBuilder;
+    let mut b = ObjectBuilder::new();
+    for (k, v) in iter {
+        b = b.field(k, v);
+    }
+    crate::mutate::upsert_at_path(json, path, &b.finish())
+}
+
+/// Replace the object at `path` with a JSON encoding of `map`.
+pub fn write_hashmap_at<T: crate::ToJsonBytes>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    map: &std::collections::HashMap<String, T>,
+) -> Result<(), Error> {
+    write_map_iter_at(json, path, map.iter().map(|(k, v)| (k.as_str(), v)))
+}
+
+/// Replace the object at `path` with a JSON encoding of `map` (sorted keys).
+pub fn write_btreemap_at<T: crate::ToJsonBytes>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    map: &std::collections::BTreeMap<String, T>,
+) -> Result<(), Error> {
+    write_map_iter_at(json, path, map.iter().map(|(k, v)| (k.as_str(), v)))
 }
 
 #[cfg(test)]

@@ -61,6 +61,18 @@ use crate::project::{project, ProjectPlan};
 /// That is intentional and first-class: use partial "view structs" the way prost
 /// users use messages, not 1:1 mirrors of every JSON key.
 ///
+/// # Nested fields (serde-like)
+///
+/// With `#[derive(JsonView)]`, a field whose type is **not** a known scalar /
+/// `HashMap` / `BTreeMap` is treated as a **nested** [`JsonView`] at `path`
+/// (wire: `"meta": { … }`), matching serde’s default nested-struct behavior.
+///
+/// * The nested type **must** implement [`JsonView`] (usually via derive) —
+///   enforced at **compile time**.
+/// * Custom `FromJsonSlice` newtypes that are not in the built-in scalar list
+///   need `#[json(from_slice)]` so the derive does not treat them as nested views.
+/// * Spread into the parent object: `#[json(flatten)]` (not nested).
+///
 /// # Indexing
 ///
 /// Prefer [`read_from_indexed`](Self::read_from_indexed) or
@@ -69,6 +81,14 @@ use crate::project::{project, ProjectPlan};
 ///
 /// Indexes bind to a fixed byte snapshot. After in-place mutate/delete, rebuild or
 /// drop the index (see [`IndexedDocument`]).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a nested jshift JSON field",
+    label = "`JsonView` is not implemented for `{Self}`",
+    note = "serde users: nested structs need `#[derive(JsonView)]` on the nested type (like `Deserialize`). \
+            Wire shape is `{{\"field\": {{...}} }}`. For flatten into the parent object use `#[json(flatten)]`. \
+            For a custom scalar newtype implementing `FromJsonSlice`, mark the field `#[json(from_slice)]`. \
+            Built-in scalars (`String`, integers, `bool`, …) and `HashMap`/`BTreeMap<String, V>` are not nested views."
+)]
 pub trait JsonView: Sized {
     /// Read this projection from raw JSON bytes (linear path scans).
     fn read_from(json: &[u8]) -> Result<Self, Error>;
@@ -189,6 +209,152 @@ pub fn project_view_collect<T: JsonView>(json: &[u8], array_path: &str) -> Resul
 #[inline]
 pub fn read_view<T: JsonView>(json: &[u8]) -> Result<T, Error> {
     T::read_from(json)
+}
+
+/// Read nested `T: JsonView` at a path (child value becomes the view’s root).
+///
+/// Wire shape is the serde default nested object: `"meta": { … }`.
+/// Used by `#[json(path = "meta")] meta: Meta` where `Meta: JsonView`.
+///
+/// If `T` does not implement [`JsonView`], the compiler error points here
+/// (see the trait’s `on_unimplemented` note).
+///
+/// # Errors
+///
+/// Propagates path/scan errors and `T::read_from` failures.
+#[inline]
+pub fn read_view_at<T: JsonView>(
+    json: &[u8],
+    path: &[crate::path::PathSegment],
+) -> Result<T, Error> {
+    let slice = crate::scan::find_value(json, path)?;
+    T::read_from(slice)
+}
+
+/// Optional nested view: missing path or JSON `null` → [`None`].
+///
+/// Other type/syntax errors still fail (same spirit as `Option` + path scalars).
+pub fn read_view_at_opt<T: JsonView>(
+    json: &[u8],
+    path: &[crate::path::PathSegment],
+) -> Result<Option<T>, Error> {
+    match crate::scan::find_value(json, path) {
+        Ok(slice) => {
+            if is_json_null(slice) {
+                return Ok(None);
+            }
+            Ok(Some(T::read_from(slice)?))
+        }
+        Err(Error::PathNotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// **Open** nested write: apply `view.write_into` on the child value at `path`.
+///
+/// Unknown keys **inside** the existing child object are preserved (prost-like).
+/// This is what `#[derive(JsonView)]` uses for parent `write_into`.
+///
+/// Steps:
+/// 1. Locate the value at `path` (create `{}` if missing).
+/// 2. If the value is not an object, replace it with `{}`.
+/// 3. Copy that span into a temporary buffer, run [`JsonView::write_into`],
+/// 4. Splice the result back into the parent document.
+///
+/// # Closed card instead
+///
+/// Use [`write_view_at_closed`] / [`JsonView::to_schema_bytes`] when you want to
+/// **replace** the child with only schema fields (e.g. building a thin response).
+///
+/// # Errors
+///
+/// Path/upsert failures, or errors from `T::write_into`.
+pub fn write_view_at<T: JsonView>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    view: &T,
+) -> Result<(), Error> {
+    write_view_at_open(json, path, view)
+}
+
+/// Open nested write when `Some`; no-op when `None` (does **not** delete the path).
+#[inline]
+pub fn write_view_at_opt<T: JsonView>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    view: Option<&T>,
+) -> Result<(), Error> {
+    if let Some(v) = view {
+        write_view_at_open(json, path, v)?;
+    }
+    Ok(())
+}
+
+/// Open nested write (same as [`write_view_at`]; explicit name for call sites).
+pub fn write_view_at_open<T: JsonView>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    view: &T,
+) -> Result<(), Error> {
+    use crate::mutate::upsert_at_path;
+    use crate::scan::{find_value_offsets, skip_whitespace};
+
+    // Ensure a value exists at path.
+    if find_value_offsets(json, path).is_err() {
+        upsert_at_path(json, path, b"{}")?;
+    }
+
+    let (start, end) = find_value_offsets(json, path)?;
+    // Non-object (null, array, primitive) → start a fresh open object.
+    let s = skip_whitespace(&json[start..end], 0);
+    let mut nested = if s < (end - start) && json[start + s] == b'{' {
+        json[start..end].to_vec()
+    } else {
+        b"{}".to_vec()
+    };
+
+    view.write_into(&mut nested)?;
+    // Splice child bytes back (preserves parent keys outside `path`).
+    json.splice(start..end, nested);
+    Ok(())
+}
+
+/// **Closed** nested write: replace the value at `path` with `view.to_schema_bytes()`.
+///
+/// Unknown keys inside a previous child object are **dropped**. Prefer this for
+/// thin cards / API responses; prefer [`write_view_at`] for open documents.
+#[inline]
+pub fn write_view_at_closed<T: JsonView>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    view: &T,
+) -> Result<(), Error> {
+    let bytes = view.to_schema_bytes()?;
+    crate::mutate::upsert_at_path(json, path, &bytes)
+}
+
+/// Closed nested write when `Some`; no-op when `None`.
+#[inline]
+pub fn write_view_at_closed_opt<T: JsonView>(
+    json: &mut Vec<u8>,
+    path: &[crate::path::PathSegment],
+    view: Option<&T>,
+) -> Result<(), Error> {
+    if let Some(v) = view {
+        write_view_at_closed(json, path, v)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn is_json_null(slice: &[u8]) -> bool {
+    use crate::scan::skip_whitespace;
+    let s = skip_whitespace(slice, 0);
+    let mut e = slice.len();
+    while e > s && matches!(slice[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        e -= 1;
+    }
+    &slice[s..e] == b"null"
 }
 
 /// Happy-path alias: bytes → `T: JsonView` (roadmap adoption surface).

@@ -209,7 +209,7 @@ impl<'a, T: JsonView> ViewList<'a, T> {
 
     /// Fallible raw-element iterator (zero-copy spans; no intermediate table).
     ///
-    /// Prefer this (or [`crate::collect`] helpers) over collecting all spans into
+    /// Prefer this (or [`CollectPolicy`](crate::CollectPolicy) / list collect helpers) over collecting all spans into
     /// a `Vec` unless you need random access — then use [`index`](Self::index).
     #[inline]
     pub fn raw_elems(&self) -> ArrayElems<'a> {
