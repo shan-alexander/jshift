@@ -393,9 +393,9 @@ pub use multi_json::{
     for_each_jsonl_multi, for_each_jsonl_view_multi, for_each_page_array, for_each_page_doc,
     for_each_page_item_raw, for_each_page_items, read_jsonl_multi, JsonlDecoder, StreamPos,
 };
-pub use mutate::{mutate_values, 
+pub use mutate::{
     append_to_array, array_len, delete_index, delete_key, insert_array_element, merge_object_shallow,
-    mutate_value, mutate_value_checked, prepend_to_array, rename_key, upsert_at_path,
+    mutate_value, mutate_value_checked, mutate_values, prepend_to_array, rename_key, upsert_at_path,
     upsert_object_key,
 };
 pub use path::{parse_path, try_parse_path, OwnedPathSegment, Path, PathSegment};

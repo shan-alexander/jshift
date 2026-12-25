@@ -583,13 +583,13 @@ fn squash(json: &[u8], open_pos: usize, mut hand_over: usize) -> Result<usize, E
     Ok(i)
 }
 
+/// Strings are compared byte by byte for this long before using `memchr2`.
+const LONG_STRING: usize = 32;
+
 /// Skip a JSON string starting at the opening `"`. Returns index after the closer.
 ///
 /// gjson-style: unrolled scan for `"` / `\`; on `\`, skip the next byte. Correct for
 /// locating the terminator in valid JSON (including `\\` and `\"`).
-/// Strings are compared byte by byte for this long before using `memchr2`.
-const LONG_STRING: usize = 32;
-
 #[inline]
 fn skip_string(json: &[u8], quote_pos: usize) -> Result<usize, Error> {
     let mut i = quote_pos + 1;
