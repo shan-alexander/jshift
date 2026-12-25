@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
+  projection code are now nested `if`s.
+
 ## [0.7.0] - 2026-07-22
 
 Ecosystem bridges, full enum tagging styles, multi-file JSON, and product API guide.

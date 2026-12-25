@@ -486,12 +486,12 @@ fn skip_value_smart(
     index: Option<&IndexedDocument<'_>>,
 ) -> Result<usize, Error> {
     let start = skip_whitespace(json, start);
-    if start < json.len()
-        && matches!(json[start], b'{' | b'[')
-        && let Some(doc) = index
-        && let Some(st) = doc.structural()
-    {
-        return st.skip_container(json, start);
+    if start < json.len() && matches!(json[start], b'{' | b'[') {
+        if let Some(doc) = index {
+            if let Some(st) = doc.structural() {
+                return st.skip_container(json, start);
+            }
+        }
     }
     skip_value(json, start)
 }
@@ -1669,13 +1669,21 @@ fn emit_array_stream(
     match sel {
         ArraySelect::Each(child) => {
             #[cfg(feature = "parallel")]
-            if ctx.allow_parallel
-                && compact
-                && let Some(ai) = array_side_table(json, open, side)
-                && ai.len() >= PARALLEL_EACH_MIN_ELEMS
-            {
-                // Owns brackets end-to-end (do not emit `[` before this return).
-                return emit_array_each_parallel(json, open, ai, child.as_ref(), omit_nulls, ctx, out);
+            if ctx.allow_parallel && compact {
+                if let Some(ai) = array_side_table(json, open, side) {
+                    if ai.len() >= PARALLEL_EACH_MIN_ELEMS {
+                        // Owns brackets end-to-end (do not emit `[` before this return).
+                        return emit_array_each_parallel(
+                            json,
+                            open,
+                            ai,
+                            child.as_ref(),
+                            omit_nulls,
+                            ctx,
+                            out,
+                        );
+                    }
+                }
             }
             out.emit_byte(b'[')?;
             let mut first = true;
@@ -2152,12 +2160,12 @@ fn emit_array(
     let arr_open = skip_whitespace(json, start);
     out.emit_byte(b'[')?;
     // PreserveSource: whitespace after `[` up to first kept element (full tree replay).
-    if matches!(ctx.plan.style, ProjectStyle::PreserveSource)
-        && let Some((fs, _, _)) = kept.first()
-    {
-        let between = &json[arr_open + 1..*fs];
-        if is_ws_only(between) {
-            out.emit_bytes(between)?;
+    if matches!(ctx.plan.style, ProjectStyle::PreserveSource) {
+        if let Some((fs, _, _)) = kept.first() {
+            let between = &json[arr_open + 1..*fs];
+            if is_ws_only(between) {
+                out.emit_bytes(between)?;
+            }
         }
     }
     let mut first = true;
@@ -2180,9 +2188,12 @@ fn emit_array(
             continue;
         }
         if !first {
-            if matches!(ctx.plan.style, ProjectStyle::PreserveSource)
-                && let Some(pe) = prev_end
-            {
+            let replay_from = if matches!(ctx.plan.style, ProjectStyle::PreserveSource) {
+                prev_end
+            } else {
+                None
+            };
+            if let Some(pe) = replay_from {
                 // Replay original comma + whitespace between source element ends.
                 let p = skip_whitespace(json, pe);
                 if p < json.len() && json[p] == b',' {
@@ -2223,44 +2234,44 @@ fn emit_array(
         last_emitted_end = Some(*e);
     }
     // PreserveSource: whitespace after last kept element before `]`.
-    if matches!(ctx.plan.style, ProjectStyle::PreserveSource)
-        && let Some(le) = last_emitted_end
-    {
-        let close = {
-            let mut p = skip_whitespace(json, le);
-            while p < end && json[p] != b']' {
-                // skip dropped elements / commas
-                if json[p] == b',' {
-                    p += 1;
-                    p = skip_whitespace(json, p);
-                    if p < end && json[p] != b']' {
-                        let _ = skip_value(json, p).map(|n| p = n);
+    if matches!(ctx.plan.style, ProjectStyle::PreserveSource) {
+        if let Some(le) = last_emitted_end {
+            let close = {
+                let mut p = skip_whitespace(json, le);
+                while p < end && json[p] != b']' {
+                    // skip dropped elements / commas
+                    if json[p] == b',' {
+                        p += 1;
                         p = skip_whitespace(json, p);
+                        if p < end && json[p] != b']' {
+                            let _ = skip_value(json, p).map(|n| p = n);
+                            p = skip_whitespace(json, p);
+                        }
+                    } else {
+                        break;
                     }
-                } else {
-                    break;
                 }
-            }
-            p
-        };
-        if close < json.len() && json[close] == b']' {
-            // Prefer original trailing ws immediately before `]` from last value.
-            let mut ws_start = le;
-            let mut ws_end = le;
-            let mut p = le;
-            while p < close {
-                if matches!(json[p], b' ' | b'\t' | b'\n' | b'\r') {
-                    if ws_end == ws_start {
-                        ws_start = p;
+                p
+            };
+            if close < json.len() && json[close] == b']' {
+                // Prefer original trailing ws immediately before `]` from last value.
+                let mut ws_start = le;
+                let mut ws_end = le;
+                let mut p = le;
+                while p < close {
+                    if matches!(json[p], b' ' | b'\t' | b'\n' | b'\r') {
+                        if ws_end == ws_start {
+                            ws_start = p;
+                        }
+                        ws_end = p + 1;
+                        p += 1;
+                    } else {
+                        break;
                     }
-                    ws_end = p + 1;
-                    p += 1;
-                } else {
-                    break;
                 }
-            }
-            if ws_end > ws_start {
-                out.emit_bytes(&json[ws_start..ws_end])?;
+                if ws_end > ws_start {
+                    out.emit_bytes(&json[ws_start..ws_end])?;
+                }
             }
         }
     }
