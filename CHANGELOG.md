@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Skipping long objects, arrays and strings is about three times faster (64-byte
   blocks, safe Rust), which speeds up finding or editing anything that comes
   after them. Short containers are scanned as before.
+- Replacing a value with a much longer or shorter one moves the tail once
+  instead of rotating it.
 
 ### Added
 - `cargo bench --bench grid`: when jshift is and is not the fastest choice.

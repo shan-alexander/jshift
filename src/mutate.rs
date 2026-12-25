@@ -715,14 +715,15 @@ fn splice_range(
         return Ok(());
     }
 
+    // One memmove of the tail. (`rotate_left`/`rotate_right` would also move the
+    // bytes being discarded, which is slow once the length changes a lot.)
     let old_total_len = json.len();
     if new_len > old_len {
-        let delta = new_len - old_len;
-        grow_and_shift_right(json, end, delta)?;
+        json.resize(old_total_len + (new_len - old_len), 0);
+        json.copy_within(end..old_total_len, start + new_len);
     } else {
-        let delta = old_len - new_len;
-        json[start + new_len..].rotate_left(delta);
-        json.truncate(old_total_len - delta);
+        json.copy_within(end.., start + new_len);
+        json.truncate(old_total_len - (old_len - new_len));
     }
     json[start..start + new_len].copy_from_slice(new_value);
     Ok(())
