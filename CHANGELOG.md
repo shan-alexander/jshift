@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `IndexedDocument` object indexes (`ObjectKeyIndex`) and `IndexedMapView` took
   the last of two duplicate keys, while `find_value` and `MapView` take the
   first. They now all take the first.
+- `ObjectKeyIndex::get`, `check_duplicate_keys*`, `validate_unique_keys*`,
+  `object_key_wins`, `deny_unknown_keys*` and `validate_closed` treat `"\u0061"`
+  and `"a"` as the same key. Duplicate checks now report such pairs, and closed
+  validation accepts an allowed key written with escapes instead of failing with
+  `Decode`. Projection still compares keys byte for byte.
 - The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
   projection code are now nested `if`s.
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with

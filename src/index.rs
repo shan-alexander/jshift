@@ -236,6 +236,8 @@ impl ArrayIndex {
 pub struct ObjectKeyIndex {
     /// Key content as stored between quotes (escaped form).
     entries: HashMap<Vec<u8>, (u32, u32)>,
+    /// Whether any key is written with escapes, so that a miss needs a second look.
+    has_escapes: bool,
     open: u32,
     close: u32,
 }
@@ -261,21 +263,37 @@ impl ObjectKeyIndex {
         self.close as usize
     }
 
-    /// Lookup by on-wire key bytes (as in a path segment / JSON key content).
+    /// Lookup by key bytes as in a path segment or JSON key content.
+    ///
+    /// A byte-for-byte match wins. Otherwise the first key written with escapes
+    /// that decodes to `key` is used, so `"\u0061"` is found by `a`.
+    ///
+    /// ```
+    /// use jshift::IndexedDocument;
+    ///
+    /// let json = br#"{"\u0061":1}"#;
+    /// let index = IndexedDocument::build_full(json, &[], &[""]).unwrap();
+    /// let (start, end) = index.object_index(&[]).unwrap().get(b"a").unwrap();
+    /// assert_eq!(&json[start..end], b"1");
+    /// ```
     pub fn get(&self, key: &[u8]) -> Option<(usize, usize)> {
+        self.get_exact(key).or_else(|| {
+            if !self.has_escapes {
+                return None;
+            }
+            self.entries
+                .iter()
+                .filter(|(wire, _)| crate::key_eq::escaped_key_is(wire, key))
+                .map(|(_, &(s, e))| (s as usize, e as usize))
+                .min()
+        })
+    }
+
+    /// Byte-for-byte lookup, for projection, which does not decode keys.
+    pub(crate) fn get_exact(&self, key: &[u8]) -> Option<(usize, usize)> {
         self.entries
             .get(key)
             .map(|&(s, e)| (s as usize, e as usize))
-    }
-
-    /// The first member whose escaped key decodes to `key`, for use after
-    /// [`get`](Self::get) misses.
-    fn get_escaped(&self, key: &str) -> Option<(usize, usize)> {
-        self.entries
-            .iter()
-            .filter(|(wire, _)| crate::key_eq::escaped_key_is(wire, key.as_bytes()))
-            .map(|(_, &(s, e))| (s as usize, e as usize))
-            .min()
     }
 
     /// All keys (on-wire form).
@@ -565,7 +583,7 @@ impl<'a> IndexedDocument<'a> {
             let PathSegment::Key(k) = path[plen] else {
                 continue;
             };
-            let Some((vs, _ve)) = table.get(k.as_bytes()).or_else(|| table.get_escaped(k)) else {
+            let Some((vs, _ve)) = table.get(k.as_bytes()) else {
                 // Key missing in map → treat as path not found (object was fully indexed).
                 return Err(Error::PathNotFound);
             };
@@ -688,6 +706,7 @@ pub fn build_object_key_index(
     }
 
     let mut entries = HashMap::new();
+    let mut has_escapes = false;
     let mut pos = skip_whitespace(json, start + 1);
     if pos >= json.len() {
         return Err(Error::InvalidJsonSyntax {
@@ -698,6 +717,7 @@ pub fn build_object_key_index(
     if json[pos] == b'}' {
         return Ok(ObjectKeyIndex {
             entries,
+            has_escapes,
             open: start as u32,
             close: pos as u32,
         });
@@ -714,6 +734,7 @@ pub fn build_object_key_index(
         if json[pos] == b'}' {
             return Ok(ObjectKeyIndex {
                 entries,
+                has_escapes,
                 open: start as u32,
                 close: pos as u32,
             });
@@ -745,6 +766,7 @@ pub fn build_object_key_index(
                 msg: "Document too large for u32 structural index",
             });
         }
+        has_escapes |= key.contains(&b'\\');
         // First member wins, as in a path walk.
         entries.entry(key).or_insert((val_start as u32, val_end as u32));
         pos = skip_whitespace(json, val_end);
@@ -759,6 +781,7 @@ pub fn build_object_key_index(
             b'}' => {
                 return Ok(ObjectKeyIndex {
                     entries,
+                    has_escapes,
                     open: start as u32,
                     close: pos as u32,
                 });
