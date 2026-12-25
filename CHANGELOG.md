@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `merge_patch` no longer erases a document that starts with whitespace. It took
+  the first byte for the root value, saw no `{`, and replaced everything with
+  `{}` before merging.
+- Edits on the root value (`append_to_array`, `upsert_object_key`,
+  `merge_object_shallow`, `rename_key`, `array_len`, `IndexedDocument::index_array`
+  and others with an empty path) work when there is whitespace around the
+  document, such as the newline at the end of a file. They used to fail with
+  `TypeMismatch` or `InvalidJsonSyntax`. An empty path now means the root value
+  alone, so `find_value` returns it trimmed and `mutate_value` keeps the
+  whitespace around it.
+- `upsert_at_path` with a path it cannot create (`"a.b[0]"` when `a` is missing)
+  no longer leaves half-made parents behind; the document stays as it was.
 - A malformed path (`"a[x]"`, `"a[-1]"`, `"a[0"`, `"["`) no longer acts on the
   parent: `parse_path` dropped the bad segment, so `mutate_value` replaced all
   of `a`, or with `"["` the whole document. Such paths now match nothing
