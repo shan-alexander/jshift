@@ -190,8 +190,12 @@ fn pointer_token_to_segment(token: String) -> OwnedPathSegment {
 /// * `.` separates object keys.
 /// * `[N]` selects a zero-based array index (`N` must be a decimal `usize`).
 /// * Empty key segments (from leading/trailing/duplicate dots) are skipped.
-/// * Unclosed `[` stops parsing (no partial index is emitted).
-/// * Non-numeric `[...]` content is skipped past the closing `]` without emitting a segment.
+///
+/// A malformed path (unclosed `[`, empty or non-numeric `[...]`, an index too
+/// large for `usize`) matches **nothing**: reads and edits through it return
+/// [`Error::PathNotFound`] and leave the document alone. The result is then a
+/// single placeholder segment, not a partial path. Use [`try_parse_path`] to
+/// find out what is wrong with a path.
 ///
 /// # Examples
 /// ```
@@ -204,13 +208,28 @@ fn pointer_token_to_segment(token: String) -> OwnedPathSegment {
 ///     PathSegment::Index(0),
 ///     PathSegment::Key("name")
 /// ]);
+///
+/// // Not the parent `a`, and not the whole document.
+/// let mut doc = br#"{"a":[1,2]}"#.to_vec();
+/// assert!(jshift::mutate_value(&mut doc, &parse_path("a[x]"), b"9").is_err());
+/// assert_eq!(doc, br#"{"a":[1,2]}"#);
 /// ```
 pub fn parse_path(s: &str) -> Vec<PathSegment<'_>> {
-    parse_path_inner(s, false).unwrap_or_default()
+    try_parse_path(s).unwrap_or_else(|_| vec![PathSegment::Key(MALFORMED_PATH)])
+}
+
+/// The key that stands for a malformed path. It holds a raw quote and a raw NUL,
+/// neither of which can appear between the quotes of a JSON key.
+pub(crate) const MALFORMED_PATH: &str = "\"\0malformed path\0";
+
+/// Whether `path` came from a string [`parse_path`] could not parse.
+#[inline]
+pub(crate) fn is_malformed(path: &[PathSegment]) -> bool {
+    matches!(path.first(), Some(PathSegment::Key(k)) if *k == MALFORMED_PATH)
 }
 
 /// Strict path parser. Returns [`Error::InvalidPath`] for malformed path syntax
-/// instead of silently dropping segments.
+/// that says what is wrong.
 ///
 /// # Examples
 /// ```
@@ -226,57 +245,40 @@ pub fn parse_path(s: &str) -> Vec<PathSegment<'_>> {
 /// ));
 /// ```
 pub fn try_parse_path(s: &str) -> Result<Vec<PathSegment<'_>>, Error> {
-    parse_path_inner(s, true)
+    parse_path_inner(s)
 }
 
-fn parse_path_inner(mut s: &str, strict: bool) -> Result<Vec<PathSegment<'_>>, Error> {
+fn parse_path_inner(mut s: &str) -> Result<Vec<PathSegment<'_>>, Error> {
     let mut segments = Vec::new();
     while !s.is_empty() {
         if s.starts_with('.') {
             s = &s[1..];
             continue;
         }
-        if s.is_empty() {
-            break;
-        }
         if s.starts_with('[') {
-            match s.find(']') {
-                Some(end_idx) => {
-                    let idx_str = &s[1..end_idx];
-                    if idx_str.is_empty() {
-                        if strict {
-                            return Err(Error::InvalidPath {
-                                msg: "Empty array index brackets",
-                            });
-                        }
-                    } else if !idx_str.bytes().all(|b| b.is_ascii_digit()) {
-                        if strict {
-                            return Err(Error::InvalidPath {
-                                msg: "Non-numeric array index",
-                            });
-                        }
-                    } else {
-                        match idx_str.parse::<usize>() {
-                            Ok(idx) => segments.push(PathSegment::Index(idx)),
-                            Err(_) if strict => {
-                                return Err(Error::InvalidPath {
-                                    msg: "Array index out of range for usize",
-                                });
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    s = &s[end_idx + 1..];
-                }
-                None => {
-                    if strict {
-                        return Err(Error::InvalidPath {
-                            msg: "Unclosed array index bracket '['",
-                        });
-                    }
-                    break;
-                }
+            let Some(end_idx) = s.find(']') else {
+                return Err(Error::InvalidPath {
+                    msg: "Unclosed array index bracket '['",
+                });
+            };
+            let idx_str = &s[1..end_idx];
+            if idx_str.is_empty() {
+                return Err(Error::InvalidPath {
+                    msg: "Empty array index brackets",
+                });
             }
+            if !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::InvalidPath {
+                    msg: "Non-numeric array index",
+                });
+            }
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                return Err(Error::InvalidPath {
+                    msg: "Array index out of range for usize",
+                });
+            };
+            segments.push(PathSegment::Index(idx));
+            s = &s[end_idx + 1..];
         } else {
             let end_key = s.find(['.', '[']).unwrap_or(s.len());
             let key = &s[..end_key];

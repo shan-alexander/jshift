@@ -2,7 +2,7 @@ use memchr::{memchr, memchr2};
 
 use crate::error::Error;
 use crate::key_eq::escaped_key_is;
-use crate::path::PathSegment;
+use crate::path::{PathSegment, is_malformed};
 
 /// Locates a JSON value byte-slice within a raw JSON buffer by its path.
 ///
@@ -169,6 +169,9 @@ pub(crate) fn find_value_offsets(json: &[u8], path: &[PathSegment]) -> Result<(u
     if path.is_empty() {
         return Ok((0, json.len()));
     }
+    if is_malformed(path) {
+        return Err(Error::PathNotFound);
+    }
     let pos = skip_whitespace(json, 0);
     if pos >= json.len() {
         return Err(Error::InvalidJsonSyntax {
@@ -211,6 +214,9 @@ pub(crate) fn find_from_value(
     if path.is_empty() {
         let end = skip_value(json, val_start)?;
         return Ok((val_start, end));
+    }
+    if is_malformed(path) {
+        return Err(Error::PathNotFound);
     }
     if val_start >= json.len() {
         return Err(Error::InvalidJsonSyntax {
