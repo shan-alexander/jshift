@@ -14,7 +14,7 @@ It's built for high-performance; selectively **query** and **modify** JSON on **
 
 > 🚀 **5x to over 10,000x faster** 🚀
 
-> from about 5x (last field of a 1 KB document) and 25x (last field of 5 MB) to over 10,000x (a field near the front of a large document).
+> from about 5x (last field of a 1 KB document) and 20x (last field of 5 MB) to over 10,000x (a field near the front of a large document).
 
 Against a serde struct that declares only the field, the gap is much smaller: none for a late field of a 1 KB document, about 3x for a late field of a large one. See [When to use jshift, and when not to](#when-to-use-jshift-and-when-not-to).
 
@@ -567,6 +567,24 @@ cost). After you already hold a map, pure HashMap get is faster — use
 ---
 
 ## Benchmarks on JSON tasks (path engine matrix)
+
+### Added 2026-12-25: a serde struct with one field
+
+The find benches in `benches/json_benchmark.rs` now also run `serde_json` into a
+struct that declares only the field. These rows were measured separately from the
+tables below, on a different machine (an Intel Xeon virtual machine, 8 threads),
+with rustc 1.100.1 and a 1-minute load average of 3 to 5. Compare them with each
+other, not with the older tables.
+
+| Find one field | jshift | serde one-field struct | serde `Value` |
+| :--- | ---: | ---: | ---: |
+| ~10 MiB, late field (`JSON Find Value`) | 3.96 ms | 9.31 ms | 159 ms |
+| ~10 MiB, first key (`Fair Find key-first`) | 30 ns | 9.26 ms | 162 ms |
+| ~1 KB, early field (`Fair Find small`) | 29 ns | 701 ns | 4.36 µs |
+
+The struct skips building a tree but still reads the whole document, so jshift's
+lead over it is about 2x to 3x on a late field and far larger on an early one.
+
 
 The bench is designed to provide a fair comparison between jshift, serde, gjson, and sonic-rs.
 
