@@ -141,7 +141,7 @@ mod tests {
         let raw: RawJson = doc.get("meta").unwrap();
         assert_eq!(raw.as_bytes(), br#"{"x":1,"y":true}"#);
         assert_eq!(raw.get::<u64>("x").unwrap(), 1);
-        assert_eq!(raw.get::<bool>("y").unwrap(), true);
+        assert!(raw.get::<bool>("y").unwrap());
         // re-emit
         assert_eq!(raw.to_json_bytes(), br#"{"x":1,"y":true}"#);
     }

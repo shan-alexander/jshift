@@ -91,6 +91,10 @@ name = "flatten_50mb_bench"
 required-features = ["derive", "serde"]
 
 [[example]]
+name = "array_insert_bench"
+required-features = ["derive"]
+
+[[example]]
 name = "multi_json_bench"
 required-features = ["derive"]
 

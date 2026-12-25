@@ -24,7 +24,7 @@
 //! | Feature | Default | Purpose |
 //! | --- | --- | --- |
 //! | `derive` | yes | `JsonMutatorSchema` / `JsonView` (structs + externally tagged enums) |
-//! | `serde` | no | `AsJshiftView` Deserialize/Serialize bridge — see the [serde bridge guide](crate::serde_bridge_guide) |
+//! | `serde` | no | `AsJshiftView` Deserialize/Serialize bridge — see the `serde_bridge_guide` module (same feature) |
 //! | `axum` | no | `JshiftJson` / `JshiftDoc` extractors |
 //! | `parallel` | no | Rayon-backed parallel list projections on large indexed arrays |
 //! | `dhat-heap` | no | dhat global allocator for `examples/alloc_profile` (local profiling only) |
@@ -65,8 +65,8 @@
 //! * **Build without Value:** [`ObjectBuilder`] / [`JsonWriter`]; [`JsonView::to_schema_bytes`].
 //! * **Enums:** external (default), internal, adjacent, untagged — free functions +
 //!   derive (`#[json(tag)]` / `content` / `untagged`). See [`enums`] and the [API guide](crate::api_guide).
-//! * **Ecosystem bridges (opt-in):** feature `serde` → [`AsJshiftView`]; feature `axum` →
-//!   [`JshiftJson`] / [`JshiftDoc`].
+//! * **Ecosystem bridges (opt-in):** feature `serde` → `AsJshiftView`; feature `axum` →
+//!   `JshiftJson` / `JshiftDoc`.
 //! * **When to use what:** [`api_guide`] — ingest vs `JsonView` vs project vs raw land.
 //! * **Batch mutate:** [`MutateOp`] / [`BatchPlan`] / [`apply_ops`]; [`rename_key`],
 //!   [`merge_object_shallow`].
@@ -78,7 +78,7 @@
 //! * **Multi-file / pages:** [`for_each_page_items`], [`for_each_jsonl_multi`],
 //!   incremental [`JsonlDecoder`] (chunked JSONL without merging buffers).
 //!   Live catalog demo: `examples/teefury_ingest_bench` (Shopify pages → listing cards).
-//! * **Field projection:** [`project`] / [`project_paths`] / [`project_jmespath`] /
+//! * **Field projection:** [`project`](fn@crate::project) / [`project_paths`] / [`project_jmespath`] /
 //!   [`ProjectPlan`] (keep-list + JMESPath subset → new JSON); streaming
 //!   [`project_each`] for per-row cards without a giant output array.
 //! * **Projection estimates:** [`estimate_projected_len`] / [`projected_len`].
@@ -1286,7 +1286,6 @@ mod tests {
 
         // Open write: update flattened field, preserve noise
         let mut buf = raw.to_vec();
-        e.meta;
         let updated = Event {
             id: 7,
             meta: Meta {

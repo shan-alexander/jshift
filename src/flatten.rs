@@ -10,7 +10,7 @@
 //! * **Write** — [`JsonView::write_into`] the child into the parent buffer
 //!   (open upsert of the child’s named paths only).
 //! * **Schema emit** — copy child object **members as raw spans** into an
-//!   [`ObjectBuilder`] (no re-escape of unescaped keys, no re-encode of values).
+//!   `ObjectBuilder` (no re-escape of unescaped keys, no re-encode of values).
 //!
 //! ```
 //! # #[cfg(feature = "derive")]

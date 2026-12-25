@@ -3,7 +3,7 @@ use quote::quote;
 use std::collections::BTreeSet;
 use syn::{parse_macro_input, Data, DeriveInput, Fields, Ident, Type};
 
-/// Derive typed JSON path readers/mutators and implement [`jshift::JsonView`].
+/// Derive typed JSON path readers/mutators and implement `jshift::JsonView`.
 ///
 /// Same as [`JsonView`] — kept for backward compatibility.
 ///
@@ -1473,7 +1473,7 @@ fn static_array_prefixes_from_segments(segs: &[DerSegment]) -> Vec<String> {
     out
 }
 
-/// Split `a.b.c` → parent `[a, b]` + key `"c"` for [`jshift::delete_key`].
+/// Split `a.b.c` → parent `[a, b]` + key `"c"` for `jshift::delete_key`.
 /// Returns `None` when the path is empty or does not end in a key segment.
 fn parent_and_last_key(segs: &[DerSegment]) -> Option<(Vec<&DerSegment>, String)> {
     let last = segs.last()?;
@@ -1906,18 +1906,17 @@ fn get_enum_repr(input: &DeriveInput) -> Result<EnumRepr, syn::Error> {
     Ok(EnumRepr::External)
 }
 
+/// Per-variant parts built by [`enum_struct_fields`]: field reads, field
+/// write statements, binding names and JSON keys.
+type EnumStructFields<'a> = (
+    Vec<proc_macro2::TokenStream>,
+    Vec<proc_macro2::TokenStream>,
+    Vec<&'a syn::Ident>,
+    Vec<String>,
+);
+
 /// Shared struct-variant field decode/encode for enums.
-fn enum_struct_fields(
-    named: &syn::FieldsNamed,
-) -> Result<
-    (
-        Vec<proc_macro2::TokenStream>,
-        Vec<proc_macro2::TokenStream>,
-        Vec<&syn::Ident>,
-        Vec<String>,
-    ),
-    syn::Error,
-> {
+fn enum_struct_fields(named: &syn::FieldsNamed) -> Result<EnumStructFields<'_>, syn::Error> {
     let mut field_reads = Vec::new();
     let mut field_write_stmts = Vec::new();
     let mut field_pats = Vec::new();

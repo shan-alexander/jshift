@@ -21,7 +21,7 @@ pub enum ProjectPathSegment {
 
 /// Selection / expression node over a JSON value span.
 ///
-/// Extension point for JMESPath. New shapes become new arms; [`crate::project`]
+/// Extension point for JMESPath. New shapes become new arms; [`crate::project()`]
 /// remains the executor.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
