@@ -304,6 +304,7 @@ mod path;
 mod project;
 mod raw;
 mod scan;
+mod skip_blocks;
 mod strict;
 mod typed_doc;
 mod validate;

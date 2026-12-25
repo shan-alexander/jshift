@@ -1,4 +1,4 @@
-use memchr::memchr;
+use memchr::{memchr, memchr2};
 
 use crate::error::Error;
 use crate::key_eq::escaped_key_is;
@@ -449,6 +449,19 @@ fn is_squash_stop(ch: u8) -> bool {
 /// skipping large arrays of short-string objects (memchr call overhead adds up).
 /// Safe Rust only (`forbid(unsafe_code)`).
 fn skip_squash(json: &[u8], open_pos: usize) -> Result<usize, Error> {
+    squash(json, open_pos, open_pos.saturating_add(SHORT_CONTAINER))
+}
+
+/// Containers that close within this many bytes are scanned byte by byte, which
+/// is quicker than setting up a block. Longer ones switch to
+/// [`crate::skip_blocks`].
+const SHORT_CONTAINER: usize = 128;
+
+/// Scan a container, handing over to the block scanner once past `hand_over`.
+/// With `hand_over == usize::MAX` this is the plain scanner, which the tests use
+/// as the reference.
+#[inline(always)]
+fn squash(json: &[u8], open_pos: usize, mut hand_over: usize) -> Result<usize, Error> {
     let mut depth = 1isize;
     let mut i = open_pos + 1;
     let len = json.len();
@@ -491,6 +504,15 @@ fn skip_squash(json: &[u8], open_pos: usize) -> Result<usize, Error> {
             });
         }
 
+        // `i` is on a stop byte, so outside any string and not escaped.
+        if i >= hand_over {
+            if let Some(end) = crate::skip_blocks::close_from(json, i, depth.unsigned_abs()) {
+                return Ok(end);
+            }
+            // Unterminated: finish byte by byte to report what is wrong.
+            hand_over = usize::MAX;
+        }
+
         match json[i] {
             b'"' => i = skip_string(json, i)?,
             b'{' | b'[' => {
@@ -517,12 +539,21 @@ fn skip_squash(json: &[u8], open_pos: usize) -> Result<usize, Error> {
 ///
 /// gjson-style: unrolled scan for `"` / `\`; on `\`, skip the next byte. Correct for
 /// locating the terminator in valid JSON (including `\\` and `\"`).
+/// Strings are compared byte by byte for this long before using `memchr2`.
+const LONG_STRING: usize = 32;
+
 #[inline]
 fn skip_string(json: &[u8], quote_pos: usize) -> Result<usize, Error> {
     let mut i = quote_pos + 1;
     let len = json.len();
+    // Past this point the string is long enough for `memchr2` to pay off.
+    let long = i.saturating_add(LONG_STRING);
     loop {
         while i + 8 <= len {
+            if i >= long {
+                i = memchr2(b'"', b'\\', &json[i..]).map_or(len, |n| i + n);
+                break;
+            }
             let c0 = json[i];
             if c0 == b'"' || c0 == b'\\' {
                 break;
@@ -642,4 +673,73 @@ pub(crate) fn skip_whitespace(json: &[u8], mut pos: usize) -> usize {
         }
     }
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The block scanner must agree with the plain one, errors included,
+    /// whether it takes over at once or after the short-container probe.
+    fn check(json: &[u8], open: usize) {
+        let want = squash(json, open, usize::MAX);
+        for hand_over in [open + 1, open + 7, open + SHORT_CONTAINER] {
+            assert_eq!(
+                squash(json, open, hand_over),
+                want,
+                "open {open} hand-over {hand_over} in {:?}",
+                String::from_utf8_lossy(json)
+            );
+        }
+    }
+
+    fn next(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 1) as usize
+    }
+
+    #[test]
+    fn block_scan_matches_scalar_on_random_and_damaged_input() {
+        // Fragments weighted towards what matters: quotes, runs of
+        // backslashes, brackets, and filler long enough to cross blocks.
+        let parts: &[&str] = &[
+            "{", "}", "[", "]", "\"", "\"", "\\", "\\\\", "\\\"", ",", ":", "a", "1", " ", "é",
+            "\"key\":", "\"a } ] string\"", "0123456789012345678901234567890123456789",
+        ];
+        let mut state = 0x5EED_0003u64;
+        for _ in 0..30_000 {
+            let mut json = vec![b'['];
+            for _ in 0..next(&mut state) % 120 {
+                json.extend_from_slice(parts[next(&mut state) % parts.len()].as_bytes());
+            }
+            if next(&mut state) % 2 == 0 {
+                json.extend_from_slice(b"]]]");
+            }
+            check(&json, 0);
+        }
+    }
+
+    #[test]
+    fn block_scan_matches_scalar_at_every_block_offset() {
+        let tricky: &[&str] = &[
+            "]", "}", "\"]\"", "\"\\\"]\"]", "\"\\\\\"]", "\\]]", "[[[]]]]", "\"abc", "\\",
+            "",
+        ];
+        for pad in 0..200 {
+            for tail in tricky {
+                // Padding outside and inside a string, before the interesting bytes.
+                for json in [
+                    format!("[{}{tail}", " ".repeat(pad)),
+                    format!("[\"{}{tail}\"]", "x".repeat(pad)),
+                    format!("[\"{}\\\"{tail}\",1]", "x".repeat(pad)),
+                    format!("{}[{{}},{tail}", " ".repeat(pad)),
+                ] {
+                    let open = json.find('[').unwrap_or(0);
+                    check(json.as_bytes(), open);
+                }
+            }
+        }
+    }
 }
