@@ -405,7 +405,7 @@ fn find_object_value_span_idx(
     if start < json.len() && json[start] == b'{' {
         if let Some(doc) = index {
             if let Some(oi) = doc.object_index_at_open(start) {
-                return oi.get(key).ok_or(Error::PathNotFound);
+                return oi.get_exact(key).ok_or(Error::PathNotFound);
             }
         }
     }
@@ -425,7 +425,7 @@ fn find_object_value_start(
     if start < json.len() && json[start] == b'{' {
         if let Some(doc) = index {
             if let Some(oi) = doc.object_index_at_open(start) {
-                return oi.get(key).map(|(s, _)| s).ok_or(Error::PathNotFound);
+                return oi.get_exact(key).map(|(s, _)| s).ok_or(Error::PathNotFound);
             }
         }
     }
@@ -3171,7 +3171,7 @@ fn emit_multi_hash_fields_one_pass(
     if let Some(doc) = ctx.index {
         if let Some(oi) = doc.object_index_at_open(obj_start) {
             for (wire, idxs) in &want {
-                if let Some((vs, ve)) = oi.get(wire) {
+                if let Some((vs, ve)) = oi.get_exact(wire) {
                     for &i in idxs {
                         spans[i] = Some((vs, ve));
                     }

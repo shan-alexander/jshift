@@ -778,18 +778,12 @@ mod tests {
             parse_path("..a..b."),
             vec![PathSegment::Key("a"), PathSegment::Key("b")]
         );
-        // Unclosed bracket stops parsing (does not emit a fake key of the rest).
-        assert_eq!(parse_path("a[1"), vec![PathSegment::Key("a")]);
-        // Non-numeric index is skipped.
-        assert_eq!(
-            parse_path("a[foo].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
-        );
-        // Empty brackets skipped.
-        assert_eq!(
-            parse_path("a[].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
-        );
+        // A malformed segment spoils the whole path instead of being dropped,
+        // which would have aimed the path at the parent.
+        for bad in ["a[1", "a[foo].b", "a[].b"] {
+            assert_eq!(parse_path(bad), parse_path("["), "{bad}");
+            assert_eq!(parse_path(bad).len(), 1, "{bad}");
+        }
     }
 
     #[test]
@@ -969,10 +963,10 @@ mod tests {
             try_parse_path("a[1a]"),
             Err(Error::InvalidPath { .. })
         ));
-        // Lenient parse_path still drops bad index without error.
+        // parse_path does not error, but the result matches nothing.
         assert_eq!(
-            parse_path("a[x].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
+            find_value(br#"{"a":{"b":1}}"#, &parse_path("a[x].b")),
+            Err(Error::PathNotFound)
         );
         assert_eq!(
             try_parse_path("a[0].b").unwrap(),

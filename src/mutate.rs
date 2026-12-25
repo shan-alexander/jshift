@@ -424,6 +424,10 @@ pub fn upsert_at_path(
     if path.is_empty() {
         return mutate_value(json, path, new_value);
     }
+    // Otherwise the placeholder would be created as a key.
+    if crate::path::is_malformed(path) {
+        return Err(Error::PathNotFound);
+    }
     if new_value.is_empty() {
         return Err(Error::InvalidJsonSyntax {
             pos: 0,
