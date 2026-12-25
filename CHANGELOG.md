@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
   projection code are now nested `if`s.
+- `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with
+  and without default features (broken intra-doc links; examples that need
+  `derive` now declare it).
+
+### Added
+- `ObjectBuilder::is_empty` and `ArrayBuilder::is_empty`.
 
 ## [0.7.0] - 2026-07-22
 

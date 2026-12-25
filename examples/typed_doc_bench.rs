@@ -318,7 +318,7 @@ fn bench_view_list_index(label: &str, json: &[u8], n: usize, mid: usize, iters: 
         std::hint::black_box(c.id);
     });
 
-    let j_prepare = mean_ns(iters.min(20).max(5), || {
+    let j_prepare = mean_ns(iters.clamp(5, 20), || {
         let indexed = list.index().unwrap();
         std::hint::black_box(indexed.len());
     });

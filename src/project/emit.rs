@@ -954,7 +954,7 @@ fn is_emitted_null(v: &[u8]) -> bool {
 
 /// Iterate every array element without materializing a full `Vec` of spans first.
 ///
-/// With a side-table: O(1) start per element via [`ArrayIndex::element_start`], then
+/// With a side-table: O(1) start per element via `ArrayIndex::element_start`, then
 /// a single `skip_value` for that element's end (siblings are never scanned to *find*
 /// the start). Without a table: sequential scan.
 ///
@@ -1928,6 +1928,7 @@ fn emit_array_each_parallel(
 /// Used exclusively when [`ProjectStyle::Compact`]. Parallel Each also lands here via the
 /// same Compact-only gate. Pretty / PreserveSource must use [`stream_projection_elem`].
 #[inline]
+#[allow(clippy::too_many_arguments)] // recursion state is passed explicitly
 fn stream_projection_elem_compact(
     json: &[u8],
     s: usize,
@@ -1983,6 +1984,7 @@ fn stream_projection_elem_compact(
 ///
 /// Updates `first` when something is written. Prefer [`stream_projection_elem_compact`]
 /// on the default Compact bulk path.
+#[allow(clippy::too_many_arguments)] // recursion state is passed explicitly
 fn stream_projection_elem(
     json: &[u8],
     s: usize,
