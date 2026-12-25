@@ -700,7 +700,6 @@ fn require_container(
     Ok(())
 }
 
-/// Replace `json[start..end]` with `new_value`, growing or shrinking as needed.
 /// Replace several values in one call, moving each byte of the buffer at most
 /// once. All values are located before anything changes, so on error `json` is
 /// untouched.
@@ -835,6 +834,7 @@ fn splice_many(
     json.truncate(new_len);
 }
 
+/// Replace `json[start..end]` with `new_value`, growing or shrinking as needed.
 fn splice_range(
     json: &mut Vec<u8>,
     start: usize,
