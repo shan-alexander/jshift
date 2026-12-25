@@ -52,7 +52,7 @@ axum = { version = "0.8", optional = true, default-features = false, features = 
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 criterion = "0.5"
 rayon = "1.8"
 gjson = "0.8"
@@ -73,6 +73,12 @@ harness = false
 [[bench]]
 name = "project_benchmark"
 harness = false
+
+# `cargo bench --bench grid`: a full timing run, so not part of `cargo test`.
+[[bench]]
+name = "grid"
+harness = false
+test = false
 
 [[example]]
 name = "axum_jshift"
