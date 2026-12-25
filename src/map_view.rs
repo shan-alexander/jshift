@@ -217,7 +217,8 @@ impl<'a, T: FromJsonSlice> MapView<'a, T> {
         for ent in ObjectEntries::open(self.bytes)? {
             let ent = ent?;
             if let Ok(k) = ent.key_str() {
-                by_key.insert(k, ent.value);
+                // First member wins, as in `get_raw` on the unindexed view.
+                by_key.entry(k).or_insert(ent.value);
             } else {
                 escaped.push((ent.key_raw, ent.value));
             }

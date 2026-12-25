@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parent: `parse_path` dropped the bad segment, so `mutate_value` replaced all
   of `a`, or with `"["` the whole document. Such paths now match nothing
   (`PathNotFound`).
+- `IndexedDocument` object indexes (`ObjectKeyIndex`) and `IndexedMapView` took
+  the last of two duplicate keys, while `find_value` and `MapView` take the
+  first. They now all take the first.
 - The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
   projection code are now nested `if`s.
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with

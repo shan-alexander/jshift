@@ -745,7 +745,8 @@ pub fn build_object_key_index(
                 msg: "Document too large for u32 structural index",
             });
         }
-        entries.insert(key, (val_start as u32, val_end as u32));
+        // First member wins, as in a path walk.
+        entries.entry(key).or_insert((val_start as u32, val_end as u32));
         pos = skip_whitespace(json, val_end);
         if pos >= json.len() {
             return Err(Error::InvalidJsonSyntax {
