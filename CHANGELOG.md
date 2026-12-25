@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of rotating it.
 
 ### Added
+- `mutate_values`: several edits in one call. Edits to keys of one object are
+  found in a single scan, and every byte moves at most once.
 - `cargo bench --bench grid`: when jshift is and is not the fastest choice.
 - `ObjectBuilder::is_empty` and `ArrayBuilder::is_empty`.
 - Opt-in strict mode: `validate_document` (full RFC 8259, depth and size

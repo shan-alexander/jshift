@@ -47,6 +47,13 @@ For input you do not trust, use `find_value_strict`, `mutate_value_strict`,
 the whole document on every call, so they cost far more than the default
 functions on large inputs.
 
+### Several values in one document
+
+To read several fields, index the object once
+(`IndexedDocument::build(json, &[])?`, then `index_object(&[])`) and look them up,
+instead of scanning from the start for each. To edit several, call
+`mutate_values` once instead of `mutate_value` repeatedly.
+
 ### Escaped keys
 
 Paths match key bytes as written in the document. A key written with escapes

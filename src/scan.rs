@@ -115,6 +115,54 @@ pub(crate) fn find_object_member_offsets(
     }
 }
 
+/// One pass over the object at `open`, finding every key in `keys` (on-wire form,
+/// with the same escape fallback as a path walk). Returns
+/// `(value_start, value_end, key_index)` per key, or `None` if any is missing or
+/// the object cannot be read.
+pub(crate) fn find_members(
+    json: &[u8],
+    open: usize,
+    keys: &[&[u8]],
+) -> Option<Vec<(usize, usize, usize)>> {
+    // (byte-for-byte match, first match after decoding escapes)
+    type Found = (Option<(usize, usize)>, Option<(usize, usize)>);
+    let mut found: Vec<Found> = vec![(None, None); keys.len()];
+    let mut missing = keys.len();
+    let mut pos = skip_whitespace(json, open + 1);
+    while missing > 0 && json.get(pos) != Some(&b'}') {
+        if json.get(pos) != Some(&b'"') {
+            return None;
+        }
+        let key_end = find_string_end(json, pos + 1).ok()?;
+        let key = &json[pos + 1..key_end];
+        pos = skip_whitespace(json, key_end + 1);
+        if json.get(pos) != Some(&b':') {
+            return None;
+        }
+        let start = skip_whitespace(json, pos + 1);
+        let end = skip_value(json, start).ok()?;
+        for (want, (exact, escaped)) in keys.iter().zip(&mut found) {
+            if exact.is_none() && key == *want {
+                *exact = Some((start, end));
+                missing -= 1;
+            } else if escaped.is_none() && escaped_key_is(key, want) {
+                *escaped = Some((start, end));
+            }
+        }
+        pos = skip_whitespace(json, end);
+        match json.get(pos) {
+            Some(b',') => pos = skip_whitespace(json, pos + 1),
+            Some(b'}') => {}
+            _ => return None,
+        }
+    }
+    found
+        .iter()
+        .enumerate()
+        .map(|(i, (exact, escaped))| exact.or(*escaped).map(|(s, e)| (s, e, i)))
+        .collect()
+}
+
 /// Helper that locates a JSON value byte-slice boundaries within a raw JSON buffer by its path.
 /// Returns a tuple of `(start_index, end_index)`.
 pub(crate) fn find_value_offsets(json: &[u8], path: &[PathSegment]) -> Result<(usize, usize), Error> {

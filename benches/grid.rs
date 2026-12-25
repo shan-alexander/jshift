@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use jshift::{
     IndexedDocument, PathSegment, find_value, find_value_strict, mutate_value, mutate_value_strict,
-    parse_path, validate_document,
+    mutate_values, parse_path, validate_document,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -292,7 +292,7 @@ fn several(docs: &[(&str, Vec<u8>)]) {
                     .sum()
             },
             &|| {
-                let mut index = IndexedDocument::build_structural(black_box(json)).unwrap();
+                let mut index = IndexedDocument::build(black_box(json), &[]).unwrap();
                 index.index_object(&[]).unwrap();
                 paths.iter().map(|p| number(index.find(p).unwrap())).sum()
             },
@@ -326,8 +326,9 @@ fn several(docs: &[(&str, Vec<u8>)]) {
     }
 
     header("Edit five fields in one document (new lengths)", &columns);
-    let mut rows: [(&str, Vec<f64>); 3] = [
+    let mut rows: [(&str, Vec<f64>); 4] = [
         ("jshift, five `mutate_value` calls", vec![]),
+        ("jshift, one `mutate_values` call", vec![]),
         ("serde_json, `RawValue` map", vec![]),
         ("serde_json `Value`", vec![]),
     ];
@@ -338,15 +339,20 @@ fn several(docs: &[(&str, Vec<u8>)]) {
                 mutate_value(d, path, v).unwrap();
             }
         }));
+        rows[1].1.push(time_in_place(json, &paths, &NAMES, values, |d, p, v| {
+            let edits: [(&[PathSegment], &[u8]); 5] =
+                std::array::from_fn(|i| (p[i].as_slice(), v));
+            mutate_values(d, &edits).unwrap();
+        }));
         let new = values[0].to_string();
         let raw: &RawValue = serde_json::from_str(&new).unwrap();
         let want = expected(json, &NAMES, values[0]);
         same(&raw_map_edit(json, &NAMES, raw), &want);
-        rows[1].1.push(time(|| {
+        rows[2].1.push(time(|| {
             black_box(raw_map_edit(black_box(json), &NAMES, raw));
         }));
         same(&value_edit(json, &NAMES, values[0]), &want);
-        rows[2].1.push(time(|| {
+        rows[3].1.push(time(|| {
             black_box(value_edit(black_box(json), &NAMES, values[0]));
         }));
     }
