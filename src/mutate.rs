@@ -2,7 +2,7 @@ use crate::convert::{escape_json_key, write_json_string};
 use crate::error::Error;
 use crate::path::PathSegment;
 use crate::scan::{
-    byte_at, find_object_member_offsets, find_value_offsets, scan_backwards_whitespace, skip_value,
+    byte_at, find_members, find_object_member_offsets, find_value_offsets, scan_backwards_whitespace, skip_value,
     skip_whitespace,
 };
 
@@ -700,6 +700,140 @@ fn require_container(
     Ok(())
 }
 
+/// Replace several values in one call, moving each byte of the buffer at most
+/// once. All values are located before anything changes, so on error `json` is
+/// untouched.
+///
+/// The result is the same as calling [`mutate_value`] once per edit. When every
+/// path ends in a key of the same object, that object is scanned once instead of
+/// once per edit. Paths must not repeat or contain one another.
+///
+/// Like [`mutate_value`], this does not validate the document or the values.
+/// The buffer is not reallocated if its capacity already fits the result; the
+/// list of spans is a small allocation per call.
+///
+/// ```
+/// use jshift::{mutate_values, parse_path};
+///
+/// let mut doc = br#"{"id":1,"name":"ann","ok":false}"#.to_vec();
+/// let (name, ok) = (parse_path("name"), parse_path("ok"));
+/// mutate_values(&mut doc, &[(&name, br#""bartholomew""#), (&ok, b"true")]).unwrap();
+/// assert_eq!(doc, br#"{"id":1,"name":"bartholomew","ok":true}"#);
+/// ```
+pub fn mutate_values(
+    json: &mut Vec<u8>,
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<(), Error> {
+    if edits.iter().any(|(_, value)| value.is_empty()) {
+        return Err(Error::InvalidJsonSyntax {
+            pos: 0,
+            msg: "Replacement value must not be empty",
+        });
+    }
+    // (start, end, index into `edits`), in document order.
+    let mut spans = locate_all(json, edits)?;
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(Error::InvalidPath {
+            msg: "edit paths repeat or contain one another",
+        });
+    }
+    for &(start, end, _) in &spans {
+        validate_span(json, start, end)?;
+    }
+    splice_many(json, &spans, edits);
+    Ok(())
+}
+
+/// (start, end, index into the edits) per located value.
+type Spans = Vec<(usize, usize, usize)>;
+
+fn locate_all(
+    json: &[u8],
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<Spans, Error> {
+    if let Some(spans) = locate_siblings(json, edits)? {
+        return Ok(spans);
+    }
+    edits
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| find_value_offsets(json, path).map(|(s, e)| (s, e, i)))
+        .collect()
+}
+
+/// One pass over the shared parent object, if the edits have one. `None` means
+/// "look each path up on its own", which also reports any error.
+fn locate_siblings(
+    json: &[u8],
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<Option<Spans>, Error> {
+    let Some((first, _)) = edits.first() else {
+        return Ok(None);
+    };
+    let Some((_, parent)) = first.split_last() else {
+        return Ok(None);
+    };
+    let mut keys = Vec::with_capacity(edits.len());
+    for (path, _) in edits {
+        match path.split_last() {
+            Some((PathSegment::Key(k), rest)) if rest == parent => keys.push(k.as_bytes()),
+            _ => return Ok(None),
+        }
+    }
+    let start = if parent.is_empty() {
+        skip_whitespace(json, 0)
+    } else {
+        find_value_offsets(json, parent)?.0
+    };
+    if json.get(start) != Some(&b'{') {
+        return Ok(None);
+    }
+    Ok(find_members(json, start, &keys))
+}
+
+/// Move the bytes between the edited spans to their final places, then write the
+/// new values. `spans` is sorted and does not overlap.
+fn splice_many(
+    json: &mut Vec<u8>,
+    spans: &[(usize, usize, usize)],
+    edits: &[(&[PathSegment], &[u8])],
+) {
+    let old_len = json.len();
+    // Each unchanged run after a span: (old start, old end, new start).
+    let mut runs = Vec::with_capacity(spans.len());
+    let (mut removed, mut added) = (0usize, 0usize);
+    for (n, &(start, end, edit)) in spans.iter().enumerate() {
+        removed += end - start;
+        added += edits[edit].1.len();
+        let next = spans.get(n + 1).map_or(old_len, |s| s.0);
+        runs.push((end, next, end + added - removed));
+    }
+    let new_len = old_len + added - removed;
+    json.resize(old_len.max(new_len), 0);
+    // Runs moving left go first to last, runs moving right last to first; in that
+    // order no run overwrites one that has yet to move.
+    for &(from, to, dest) in &runs {
+        if dest < from {
+            json.copy_within(from..to, dest);
+        }
+    }
+    for &(from, to, dest) in runs.iter().rev() {
+        if dest > from {
+            json.copy_within(from..to, dest);
+        }
+    }
+    let (mut removed, mut added) = (0usize, 0usize);
+    for &(start, end, edit) in spans {
+        let value = edits[edit].1;
+        let at = start + added - removed;
+        json[at..at + value.len()].copy_from_slice(value);
+        removed += end - start;
+        added += value.len();
+    }
+    json.truncate(new_len);
+}
+
 /// Replace `json[start..end]` with `new_value`, growing or shrinking as needed.
 fn splice_range(
     json: &mut Vec<u8>,
@@ -715,14 +849,15 @@ fn splice_range(
         return Ok(());
     }
 
+    // One memmove of the tail. (`rotate_left`/`rotate_right` would also move the
+    // bytes being discarded, which is slow once the length changes a lot.)
     let old_total_len = json.len();
     if new_len > old_len {
-        let delta = new_len - old_len;
-        grow_and_shift_right(json, end, delta)?;
+        json.resize(old_total_len + (new_len - old_len), 0);
+        json.copy_within(end..old_total_len, start + new_len);
     } else {
-        let delta = old_len - new_len;
-        json[start + new_len..].rotate_left(delta);
-        json.truncate(old_total_len - delta);
+        json.copy_within(end.., start + new_len);
+        json.truncate(old_total_len - (old_len - new_len));
     }
     json[start..start + new_len].copy_from_slice(new_value);
     Ok(())

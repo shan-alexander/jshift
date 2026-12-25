@@ -10,6 +10,7 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use rayon::prelude::*;
+use serde::Deserialize;
 use sonic_rs::{get as sonic_get, pointer, JsonValueTrait};
 
 /// ~10MB JSON with `target` **after** a large array (original layout).
@@ -63,6 +64,16 @@ fn generate_small_json() -> Vec<u8> {
     s.into_bytes()
 }
 
+/// What a careful serde user writes to read one field: no `Value` tree.
+#[derive(Deserialize)]
+struct Target {
+    target: u64,
+}
+
+fn serde_struct(json: &[u8]) -> u64 {
+    serde_json::from_slice::<Target>(json).unwrap().target
+}
+
 // --- original groups (kept) -------------------------------------------------
 
 fn bench_find(c: &mut Criterion) {
@@ -102,6 +113,10 @@ fn bench_find(c: &mut Criterion) {
             let v = sonic_get(json.as_slice(), &ptr).unwrap();
             assert_eq!(v.as_raw_str(), "123456");
         })
+    });
+
+    group.bench_function("serde_json_struct", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
     });
 
     group.finish();
@@ -255,6 +270,10 @@ fn bench_fair_find_key_first(c: &mut Criterion) {
         })
     });
 
+    group.bench_function("serde_json_struct", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
+    });
+
     group.finish();
 }
 
@@ -315,6 +334,10 @@ fn bench_fair_find_small(c: &mut Criterion) {
                 "1"
             );
         })
+    });
+
+    group.bench_function("serde_json_struct_target", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
     });
 
     group.finish();

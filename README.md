@@ -10,11 +10,13 @@
 
 It's built for high-performance; selectively **query** and **modify** JSON on **raw byte buffers** without the full AST allocate / serialize cycle of traditional parsers. In other words:
 
-> `jshift` can be used in place of `serde` for 
+> Compared with parsing the whole document into `serde_json::Value`, `jshift` reads or edits one field
 
-> 🚀 **+2x to +20000x speed gains** 🚀
+> 🚀 **5x to over 10,000x faster** 🚀
 
-> on common JSON tasks.
+> from about 5x (last field of a 1 KB document) and 20x (last field of 5 MB) to over 10,000x (a field near the front of a large document).
+
+Against a serde struct that declares only the field, the gap is much smaller: none for a late field of a 1 KB document, about 3x for a late field of a large one. See [When to use jshift, and when not to](#when-to-use-jshift-and-when-not-to).
 
 `jshift` is ideal for optimizing **data engineering** pipelines, API gateways and request/response transformers, webhook routers, event processors, telemetry, edge filters, and any system that handles JSON.
 
@@ -46,6 +48,13 @@ For input you do not trust, use `find_value_strict`, `mutate_value_strict`,
 `upsert_at_path_strict`, `delete_key_strict` or `validate_document`. They read
 the whole document on every call, so they cost far more than the default
 functions on large inputs.
+
+### Several values in one document
+
+To read several fields, index the object once
+(`IndexedDocument::build(json, &[])?`, then `index_object(&[])`) and look them up,
+instead of scanning from the start for each. To edit several, call
+`mutate_values` once instead of `mutate_value` repeatedly.
 
 ### Escaped keys
 
@@ -559,6 +568,24 @@ cost). After you already hold a map, pure HashMap get is faster — use
 
 ## Benchmarks on JSON tasks (path engine matrix)
 
+### Added 2026-12-25: a serde struct with one field
+
+The find benches in `benches/json_benchmark.rs` now also run `serde_json` into a
+struct that declares only the field. These rows were measured separately from the
+tables below, on a different machine (an Intel Xeon virtual machine, 8 threads),
+with rustc 1.100.1 and a 1-minute load average of 3 to 5. Compare them with each
+other, not with the older tables.
+
+| Find one field | jshift | serde one-field struct | serde `Value` |
+| :--- | ---: | ---: | ---: |
+| ~10 MiB, late field (`JSON Find Value`) | 3.96 ms | 9.31 ms | 159 ms |
+| ~10 MiB, first key (`Fair Find key-first`) | 30 ns | 9.26 ms | 162 ms |
+| ~1 KB, early field (`Fair Find small`) | 29 ns | 701 ns | 4.36 µs |
+
+The struct skips building a tree but still reads the whole document, so jshift's
+lead over it is about 2x to 3x on a late field and far larger on an early one.
+
+
 The bench is designed to provide a fair comparison between jshift, serde, gjson, and sonic-rs.
 
 **JSON files used on each bench task:**
@@ -1011,6 +1038,39 @@ project_object_fields_jsonl_write(json, "messages", &["id", "title"], &mut out).
 > jshift is a **non-validating** path engine. It assumes mostly well-formed JSON along the path you traverse. Callers must supply complete JSON value bytes for raw mutations (or use `ToJsonBytes` / `mutate_value_checked`).
 
 ---
+
+## When to use jshift, and when not to
+
+From `cargo bench --bench grid`, measured 2026-12-25 on an Intel Xeon virtual
+machine (8 threads), rustc 1.100.1, load average 5 to 6. Run it on your own
+hardware and documents before relying on a number.
+
+**Use jshift for**
+
+| Job (5 MB document unless noted) | jshift | Best other |
+| :--- | ---: | ---: |
+| Read a field near the front | 42 ns | gjson 66 ns, sonic-rs 84 ns, serde struct 7.0 ms |
+| Edit a value in place, last field | 2.4 ms | serde `RawValue` map 7.4 ms |
+| Read the last field | 2.4 ms | serde one-field struct 6.6 ms (but see sonic-rs below) |
+| Edit five fields, one `mutate_values` call | 2.6 ms | serde `RawValue` map 7.7 ms |
+| Read five fields, `IndexedDocument` | 2.4 ms | sonic-rs unchecked 2.7 ms |
+
+**Look elsewhere for**
+
+- **Late fields, when you only read and trust the input.** sonic-rs
+  `get_unchecked` is about 2x faster at 100 KB and 5 MB (1.07 ms against 2.4 ms
+  for the last field of 5 MB) and about 3x faster at 1 KB (0.40 µs against
+  1.2 µs). It does not check its input, and it is `unsafe` to call. gjson is also
+  faster at 1 KB (0.7 µs).
+- **Strict mode on small documents.** At 1 KB a strict read takes 2.2 µs, a
+  serde struct 1.2 µs. On a late field of a 5 MB document strict mode is slower
+  than a serde struct too (7.7 ms against 6.6 ms).
+- **Several fields of a small document.** At 1 KB a five-field serde struct
+  (1.3 µs) beats five `find_value` calls (3.1 µs).
+
+The fair rival is not only `serde_json::Value`: a struct with just the fields you
+need, or a map of borrowed `RawValue`s for edits, is several times faster than
+`Value`, and on small documents can match or beat jshift.
 
 ## Why jshift exists
 

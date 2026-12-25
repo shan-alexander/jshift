@@ -304,6 +304,7 @@ mod path;
 mod project;
 mod raw;
 mod scan;
+mod skip_blocks;
 mod strict;
 mod typed_doc;
 mod validate;
@@ -394,7 +395,7 @@ pub use multi_json::{
 };
 pub use mutate::{
     append_to_array, array_len, delete_index, delete_key, insert_array_element, merge_object_shallow,
-    mutate_value, mutate_value_checked, prepend_to_array, rename_key, upsert_at_path,
+    mutate_value, mutate_value_checked, mutate_values, prepend_to_array, rename_key, upsert_at_path,
     upsert_object_key,
 };
 pub use path::{parse_path, try_parse_path, OwnedPathSegment, Path, PathSegment};
