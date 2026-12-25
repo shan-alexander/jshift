@@ -19,7 +19,7 @@
 
 use crate::convert::escape_json_key;
 use crate::error::Error;
-use crate::key_eq::{hex4, key_is, same_key};
+use crate::key_eq::{escaped_key_is, hex4, key_is, same_key};
 use crate::limits::Limits;
 use crate::path::PathSegment;
 use crate::scan::{find_string_end, find_value_offsets, skip_value, skip_whitespace};
@@ -312,11 +312,14 @@ fn unique_member(json: &[u8], open: usize, wanted: Wanted<'_>) -> Result<Option<
                     pos,
                 });
             }
-            let spelled_as_asked = match wanted {
-                Wanted::Segment(s) => key == s.as_bytes(),
-                Wanted::Literal(s) => key == escape_json_key(s).as_bytes(),
+            // Only spellings the default functions would also pick.
+            let reachable = match wanted {
+                Wanted::Segment(s) => key == s.as_bytes() || escaped_key_is(key, s.as_bytes()),
+                Wanted::Literal(s) => {
+                    key == escape_json_key(s).as_bytes() || escaped_key_is(key, s.as_bytes())
+                }
             };
-            if !spelled_as_asked {
+            if !reachable {
                 return Err(Error::InvalidPath {
                     msg: "key is spelled with different escapes on the wire",
                 });

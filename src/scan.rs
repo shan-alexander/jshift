@@ -1,9 +1,13 @@
 use memchr::memchr;
 
 use crate::error::Error;
+use crate::key_eq::escaped_key_is;
 use crate::path::PathSegment;
 
 /// Locates a JSON value byte-slice within a raw JSON buffer by its path.
+///
+/// A key written with escapes (`"\u0061"`) is found by its plain spelling (`a`)
+/// when no key matches byte for byte.
 ///
 /// Returns the slice of the raw JSON value (e.g., `b"123"`, `b"\"hello\""`, or `b"{\"nested\": true}"`).
 ///
@@ -26,13 +30,15 @@ pub fn find_value<'a>(json: &'a [u8], path: &[PathSegment]) -> Result<&'a [u8], 
 }
 
 /// Locate a member of the object at `object_path` whose key content equals `key_raw`
-/// (escaped form as stored between quotes).
+/// (escaped form as stored between quotes). If none does, the first member whose
+/// escaped key decodes to `key` is used.
 ///
 /// Returns `(key_open_quote, value_start, value_end)`.
 pub(crate) fn find_object_member_offsets(
     json: &[u8],
     object_path: &[PathSegment],
     key_raw: &[u8],
+    logical: &[u8],
 ) -> Result<(usize, usize, usize), Error> {
     let (obj_start, obj_end) = find_value_offsets(json, object_path)?;
     if obj_start >= json.len() || json[obj_start] != b'{' {
@@ -43,6 +49,9 @@ pub(crate) fn find_object_member_offsets(
     }
 
     let mut pos = obj_start + 1;
+    // First member that matches only once its escapes are decoded. A raw match
+    // anywhere in the object still wins.
+    let mut escaped = None;
     loop {
         pos = skip_whitespace(json, pos);
         if pos >= obj_end {
@@ -52,7 +61,7 @@ pub(crate) fn find_object_member_offsets(
             });
         }
         if json[pos] == b'}' {
-            return Err(Error::PathNotFound);
+            return escaped.ok_or(Error::PathNotFound);
         }
         if json[pos] != b'"' {
             return Err(Error::InvalidJsonSyntax {
@@ -82,6 +91,9 @@ pub(crate) fn find_object_member_offsets(
         if key == key_raw {
             return Ok((key_open, val_start, val_end));
         }
+        if escaped.is_none() && escaped_key_is(key, logical) {
+            escaped = Some((key_open, val_start, val_end));
+        }
 
         pos = skip_whitespace(json, val_end);
         if pos >= json.len() {
@@ -93,7 +105,7 @@ pub(crate) fn find_object_member_offsets(
         if json[pos] == b',' {
             pos += 1;
         } else if json[pos] == b'}' {
-            return Err(Error::PathNotFound);
+            return escaped.ok_or(Error::PathNotFound);
         } else {
             return Err(Error::InvalidJsonSyntax {
                 pos,
@@ -191,6 +203,9 @@ fn find_in_object_offsets(
         _ => return Err(Error::PathNotFound),
     };
 
+    // First member that matches only once its escapes are decoded. A raw match
+    // anywhere in the object still wins.
+    let mut escaped = None;
     loop {
         pos = skip_whitespace(json, pos);
         if pos >= json.len() {
@@ -202,7 +217,7 @@ fn find_in_object_offsets(
 
         // Check if we hit the end of the object before finding the key
         if json[pos] == b'}' {
-            return Err(Error::PathNotFound);
+            break;
         }
 
         // We expect a string key starting with '"'
@@ -239,35 +254,11 @@ fn find_in_object_offsets(
         }
 
         if key == target_key {
-            // Matching key: only fully skip the value when this is the leaf segment.
-            // Descending into a huge array/object must not scan its entire body first.
-            if path.len() == 1 {
-                let val_end = skip_value(json, val_start)?;
-                return Ok((val_start, val_end));
-            }
-            match &path[1] {
-                PathSegment::Key(_) => {
-                    if json[val_start] == b'{' {
-                        return find_in_object_offsets(json, val_start + 1, &path[1..]);
-                    }
-                    return Err(Error::TypeMismatch {
-                        expected: "object",
-                        found: "primitive/array",
-                    });
-                }
-                PathSegment::Index(_) => {
-                    if json[val_start] == b'[' {
-                        return find_in_array_offsets(json, val_start + 1, &path[1..]);
-                    }
-                    return Err(Error::TypeMismatch {
-                        expected: "array",
-                        found: "primitive/object",
-                    });
-                }
-            }
+            return descend(json, val_start, path);
         }
-
-        // Key didn't match — skip this value and continue scanning siblings.
+        if escaped.is_none() && escaped_key_is(key, target_key) {
+            escaped = Some(val_start);
+        }
         let val_end = skip_value(json, val_start)?;
         pos = val_end;
         pos = skip_whitespace(json, pos);
@@ -281,12 +272,44 @@ fn find_in_object_offsets(
         if json[pos] == b',' {
             pos += 1; // Move past comma to scan next key-value pair
         } else if json[pos] == b'}' {
-            return Err(Error::PathNotFound); // End of object
+            break; // End of object
         } else {
             return Err(Error::InvalidJsonSyntax {
                 pos,
                 msg: "Expected comma ',' or closing brace '}'",
             });
+        }
+    }
+    match escaped {
+        Some(val_start) => descend(json, val_start, path),
+        None => Err(Error::PathNotFound),
+    }
+}
+
+/// Continue a path walk at the value of the member that matched `path[0]`.
+fn descend(json: &[u8], val_start: usize, path: &[PathSegment]) -> Result<(usize, usize), Error> {
+    if path.len() == 1 {
+        let val_end = skip_value(json, val_start)?;
+        return Ok((val_start, val_end));
+    }
+    match &path[1] {
+        PathSegment::Key(_) => {
+            if json[val_start] == b'{' {
+                return find_in_object_offsets(json, val_start + 1, &path[1..]);
+            }
+            Err(Error::TypeMismatch {
+                expected: "object",
+                found: "primitive/array",
+            })
+        }
+        PathSegment::Index(_) => {
+            if json[val_start] == b'[' {
+                return find_in_array_offsets(json, val_start + 1, &path[1..]);
+            }
+            Err(Error::TypeMismatch {
+                expected: "array",
+                found: "primitive/object",
+            })
         }
     }
 }
