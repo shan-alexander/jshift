@@ -605,7 +605,7 @@ const LONG_STRING: usize = 32;
 /// gjson-style: unrolled scan for `"` / `\`; on `\`, skip the next byte. Correct for
 /// locating the terminator in valid JSON (including `\\` and `\"`).
 #[inline]
-fn skip_string(json: &[u8], quote_pos: usize) -> Result<usize, Error> {
+pub(crate) fn skip_string(json: &[u8], quote_pos: usize) -> Result<usize, Error> {
     let mut i = quote_pos + 1;
     let len = json.len();
     // Past this point the string is long enough for `memchr2` to pay off.

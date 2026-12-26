@@ -33,6 +33,23 @@ use crate::scan::{
     skip_whitespace,
 };
 
+/// How deeply objects may nest in a merge patch: as deep as `serde_json` parses
+/// and the default of [`Limits`](crate::Limits). Each level takes stack space and
+/// another scan of what is inside it.
+const MAX_PATCH_DEPTH: usize = 128;
+
+/// Refuse the object at nesting level `depth` (1 for the patch itself) if too deep.
+fn check_patch_depth(depth: usize) -> Result<(), Error> {
+    if depth > MAX_PATCH_DEPTH {
+        return Err(Error::LimitExceeded {
+            kind: "depth",
+            limit: MAX_PATCH_DEPTH,
+            found: depth,
+        });
+    }
+    Ok(())
+}
+
 /// Apply RFC 7396 merge patch to the document root.
 ///
 /// On error the document is unchanged. See [`merge_patch_at`].
@@ -50,6 +67,9 @@ pub fn merge_patch(target: &mut Vec<u8>, patch: &[u8]) -> Result<(), Error> {
 ///
 /// If the patch repeats a key, the last one counts, as in most JSON parsers.
 /// Scalars and arrays in the patch are copied as they are, without validation.
+///
+/// A patch whose objects nest more than 128 levels deep is refused with
+/// [`Error::LimitExceeded`]. The document itself may be deeper.
 ///
 /// ```
 /// use jshift::{merge_patch_at, parse_path};
@@ -87,7 +107,7 @@ pub fn merge_patch_at(
         }
     }
     // Nothing to merge into: the patch, without its nulls, is the new value.
-    let value = new_value(patch)?;
+    let value = new_value(patch, 1)?;
     if path.is_empty() {
         target.clear();
         target.extend_from_slice(&value);
@@ -110,7 +130,7 @@ pub(crate) fn merge_object(
         spans: Vec::new(),
         values: Vec::new(),
     };
-    plan.object(json, open, end, patch)?;
+    plan.object(json, open, end, patch, 1)?;
     let Plan { spans, values, .. } = plan;
     splice_many(json, &spans, |i| values.get(i).map_or(&[], |v| &**v));
     Ok(())
@@ -157,14 +177,17 @@ impl<'p> Plan<'p> {
         self.values.push(value);
     }
 
-    /// Plan the merge of `patch` into the object at `open..end`.
+    /// Plan the merge of `patch`, at nesting level `depth` of the whole patch, into
+    /// the object at `open..end`.
     fn object(
         &mut self,
         json: &[u8],
         open: usize,
         end: usize,
         patch: &'p [u8],
+        depth: usize,
     ) -> Result<(), Error> {
+        check_patch_depth(depth)?;
         let mut entries = read_patch(patch)?;
         if entries.is_empty() {
             return Ok(());
@@ -200,9 +223,9 @@ impl<'p> Plan<'p> {
             if !self.deep {
                 self.replace(start, stop, Cow::Borrowed(value));
             } else if value[0] == b'{' && json[start] == b'{' {
-                self.object(json, start, stop, value)?;
+                self.object(json, start, stop, value, depth + 1)?;
             } else {
-                self.replace(start, stop, new_value(value)?);
+                self.replace(start, stop, new_value(value, depth + 1)?);
             }
         }
         if let Some((first, last)) = run {
@@ -227,7 +250,7 @@ impl<'p> Plan<'p> {
             crate::convert::write_json_string(&mut added, &entry.key);
             added.push(b':');
             if self.deep {
-                write_new_value(entry.value, &mut added)?;
+                write_new_value(entry.value, &mut added, depth + 1)?;
             } else {
                 added.extend_from_slice(entry.value);
             }
@@ -394,20 +417,21 @@ fn decode_key(literal: &[u8]) -> Result<Cow<'_, str>, Error> {
 }
 
 /// What a patch value becomes where there is no object to merge it into.
-fn new_value(patch: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+fn new_value(patch: &[u8], depth: usize) -> Result<Cow<'_, [u8]>, Error> {
     if patch[0] != b'{' {
         return Ok(Cow::Borrowed(patch));
     }
     let mut value = Vec::with_capacity(patch.len());
-    write_new_value(patch, &mut value)?;
+    write_new_value(patch, &mut value, depth)?;
     Ok(Cow::Owned(value))
 }
 
-fn write_new_value(patch: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+fn write_new_value(patch: &[u8], out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
     if patch[0] != b'{' {
         out.extend_from_slice(patch);
         return Ok(());
     }
+    check_patch_depth(depth)?;
     let mut entries = read_patch(patch)?;
     entries.retain(|e| e.value != b"null");
     entries.sort_unstable_by_key(|e| e.order);
@@ -418,7 +442,7 @@ fn write_new_value(patch: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         }
         crate::convert::write_json_string(out, &entry.key);
         out.push(b':');
-        write_new_value(entry.value, out)?;
+        write_new_value(entry.value, out, depth + 1)?;
     }
     out.push(b'}');
     Ok(())
