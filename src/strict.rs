@@ -167,6 +167,11 @@ fn number(json: &[u8], mut i: usize) -> Result<usize, Error> {
     Ok(i)
 }
 
+/// Whether all of `text` is one JSON number.
+pub(crate) fn is_number(text: &[u8]) -> bool {
+    number(text, 0) == Ok(text.len())
+}
+
 /// Consume `"key" :` and the whitespace after it.
 fn key_and_colon(json: &[u8], pos: usize) -> Result<usize, Error> {
     if json.get(pos) != Some(&b'"') {
