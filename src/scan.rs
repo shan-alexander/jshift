@@ -7,6 +7,11 @@ use crate::path::PathSegment;
 ///
 /// Returns the slice of the raw JSON value (e.g., `b"123"`, `b"\"hello\""`, or `b"{\"nested\": true}"`).
 ///
+/// **Warning:** this does not validate the document. It can return a value from
+/// truncated or malformed input, and takes the first of two members with the same
+/// key, where parsers such as `serde_json` take the last. Use
+/// [`find_value_strict`](crate::find_value_strict) for input you do not trust.
+///
 /// # Examples
 /// ```
 /// use jshift::{find_value, parse_path};

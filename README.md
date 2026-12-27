@@ -35,6 +35,18 @@ Simple mental model:
 
 That’s the whole product: peek, patch same buffer, and/or project thinner JSON, without unpacking and reading the whole filing cabinet.
 
+### Default mode trusts its input
+
+The path functions (`find_value`, `mutate_value`, `upsert_at_path`, `delete_key`)
+**do not validate the document**: truncated or malformed input can return a value
+or be edited. With duplicate keys they act on the **first** one, while
+`serde_json` reads the last, so an edit can be silently ignored.
+
+For input you do not trust, use `find_value_strict`, `mutate_value_strict`,
+`upsert_at_path_strict`, `delete_key_strict` or `validate_document`. They read
+the whole document on every call, so they cost far more than the default
+functions on large inputs.
+
 ### TypedDoc (typed without Value)
 
 Bring the [`JsonDoc`](https://docs.rs/jshift/latest/jshift/trait.JsonDoc.html) trait into scope for path `get` / `each_*` methods (implemented for `TypedDoc`, `TypedDocRef`, `SharedDocument`, and `Vec<u8>`).
