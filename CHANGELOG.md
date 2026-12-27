@@ -14,7 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and without default features (broken intra-doc links; examples that need
   `derive` now declare it).
 
+### Performance
+- Skipping long objects, arrays and strings is about three times faster (64-byte
+  blocks, safe Rust), which speeds up finding or editing anything that comes
+  after them. Short containers are scanned as before.
+- Replacing a value with a much longer or shorter one moves the tail once
+  instead of rotating it.
+
 ### Added
+- `mutate_values`: several edits in one call. Edits to keys of one object are
+  found in a single scan, and every byte moves at most once.
+- `cargo bench --bench grid`: when jshift is and is not the fastest choice.
 - `ObjectBuilder::is_empty` and `ArrayBuilder::is_empty`.
 - Opt-in strict mode: `validate_document` (full RFC 8259, depth and size
   limits), `find_value_strict`, `mutate_value_strict`, `upsert_at_path_strict`

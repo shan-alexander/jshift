@@ -383,9 +383,12 @@ fn resolve(json: &[u8], path: &[PathSegment]) -> Result<Result<usize, usize>, Er
 /// ```
 pub fn find_value_strict<'a>(json: &'a [u8], path: &[PathSegment]) -> Result<&'a [u8], Error> {
     validate(json, max_depth())?;
-    // A path that does not resolve gets the same error as `find_value`.
-    let _ = resolve(json, path)?;
-    let (start, end) = find_value_offsets(json, path)?;
+    let (start, end) = match resolve(json, path)? {
+        // `resolve` has found the value; no need to walk to it again.
+        Ok(at) if !path.is_empty() => (at, skip_value(json, at)?),
+        // A path that does not resolve gets the same error as `find_value`.
+        _ => find_value_offsets(json, path)?,
+    };
     Ok(&json[start..end])
 }
 
