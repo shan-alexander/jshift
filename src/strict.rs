@@ -34,10 +34,10 @@ fn syntax(pos: usize, msg: &'static str) -> Error {
 /// One bit per open container (set for objects). The first 128 levels live on
 /// the stack; only deeper documents touch the heap.
 #[derive(Default)]
-struct Nesting {
+pub(crate) struct Nesting {
     inline: [u64; 2],
     spill: Vec<u64>,
-    len: usize,
+    pub(crate) len: usize,
 }
 
 impl Nesting {
@@ -51,14 +51,14 @@ impl Nesting {
         &mut self.spill[i - 2]
     }
 
-    fn push(&mut self, is_object: bool) {
+    pub(crate) fn push(&mut self, is_object: bool) {
         let (i, bit) = (self.len / 64, 1u64 << (self.len % 64));
         let w = self.word(i);
         *w = if is_object { *w | bit } else { *w & !bit };
         self.len += 1;
     }
 
-    fn top_is_object(&mut self) -> bool {
+    pub(crate) fn top_is_object(&mut self) -> bool {
         let at = self.len - 1;
         *self.word(at / 64) & (1u64 << (at % 64)) != 0
     }

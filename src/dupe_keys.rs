@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use crate::error::Error;
 use crate::key_eq::{Decoded, same_key};
 use crate::path::{try_parse_path, PathSegment};
-use crate::scan::{find_string_end, find_value_offsets, skip_value, skip_whitespace};
+use crate::scan::{find_string_end, find_value_offsets, skip_string, skip_value, skip_whitespace};
 
 /// The key as a parser reads it. Allocates only if it is written with escapes.
 fn decoded(wire: &[u8]) -> Cow<'_, [u8]> {
@@ -229,7 +229,18 @@ pub fn validate_unique_keys_path(json: &[u8], path: &str) -> Result<(), Error> {
     }
 }
 
-/// Recursively reject duplicate keys in every nested object (unique-only, no reports).
+/// Reject duplicate keys in every object of the document, however deeply nested.
+///
+/// One pass over the document, without recursion. The error names the first
+/// repeated key in document order.
+///
+/// ```
+/// use jshift::{validate_unique_keys_deep, Error};
+///
+/// assert!(validate_unique_keys_deep(br#"[{"a":1},{"a":2}]"#).is_ok());
+/// let err = validate_unique_keys_deep(br#"{"x":{"a":1,"a":2}}"#).unwrap_err();
+/// assert_eq!(err, Error::DuplicateKey { key: "a".into(), first_pos: 6, pos: 12 });
+/// ```
 pub fn validate_unique_keys_deep(json: &[u8]) -> Result<(), Error> {
     let start = skip_whitespace(json, 0);
     if start >= json.len() {
@@ -494,66 +505,82 @@ fn scan_object_unique_only(json: &[u8], start: usize, end: usize) -> Result<(), 
     Ok(())
 }
 
+/// Check every object in the value at `start` in one pass. Keeps its own list of
+/// open containers, so no document is too deep for it.
 fn scan_value_unique(json: &[u8], start: usize) -> Result<(), Error> {
-    let start = skip_whitespace(json, start);
-    if start >= json.len() {
+    if !matches!(json.get(start), Some(b'{' | b'[')) {
         return Ok(());
     }
-    match json[start] {
-        b'{' => {
-            let end = skip_value(json, start)?;
-            scan_object_unique_only(json, start, end)?;
-            let mut pos = skip_whitespace(json, start + 1);
-            while pos < end {
-                pos = skip_whitespace(json, pos);
-                if pos >= end || json[pos] == b'}' {
-                    break;
-                }
+    let end = skip_value(json, start)?;
+    // For each open container, the keys seen so far: `None` for an array.
+    let mut open: Vec<Option<HashMap<Cow<'_, [u8]>, usize>>> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        // A value, a member or the end of a container starts here.
+        match open.last_mut() {
+            Some(Some(_)) if json[pos] == b'}' => {
+                open.pop();
+                pos = after_value(json, pos + 1);
+                continue;
+            }
+            Some(None) if json[pos] == b']' => {
+                open.pop();
+                pos = after_value(json, pos + 1);
+                continue;
+            }
+            Some(Some(seen)) => {
                 if json[pos] != b'"' {
                     return Err(Error::InvalidJsonSyntax {
                         pos,
                         msg: "Expected object key string",
                     });
                 }
-                let ks = pos + 1;
-                let ke = find_string_end(json, ks)?;
-                pos = skip_whitespace(json, ke + 1);
-                if pos >= end || json[pos] != b':' {
+                let key_end = skip_string(json, pos)? - 1;
+                let key = &json[pos + 1..key_end];
+                if let Some(first_pos) = seen.insert(decoded(key), pos) {
+                    return Err(Error::DuplicateKey {
+                        key: String::from_utf8_lossy(key).into_owned(),
+                        first_pos,
+                        pos,
+                    });
+                }
+                pos = skip_whitespace(json, key_end + 1);
+                if json.get(pos) != Some(&b':') {
                     return Err(Error::InvalidJsonSyntax {
                         pos,
                         msg: "Expected colon after object key",
                     });
                 }
                 pos = skip_whitespace(json, pos + 1);
-                let vs = pos;
-                let ve = skip_value(json, vs)?;
-                scan_value_unique(json, vs)?;
-                pos = skip_whitespace(json, ve);
-                if pos < end && json[pos] == b',' {
-                    pos += 1;
-                }
             }
-            Ok(())
+            Some(None) | None => {}
         }
-        b'[' => {
-            let end = skip_value(json, start)?;
-            let mut pos = skip_whitespace(json, start + 1);
-            while pos < end {
-                pos = skip_whitespace(json, pos);
-                if pos >= end || json[pos] == b']' {
-                    break;
-                }
-                let ve = skip_value(json, pos)?;
-                scan_value_unique(json, pos)?;
-                pos = skip_whitespace(json, ve);
-                if pos < end && json[pos] == b',' {
-                    pos += 1;
-                }
+        match json.get(pos) {
+            Some(b'{') => open.push(Some(HashMap::new())),
+            Some(b'[') => open.push(None),
+            _ => {
+                pos = after_value(json, skip_value(json, pos)?);
+                continue;
             }
-            Ok(())
         }
-        _ => Ok(()),
+        pos = skip_whitespace(json, pos + 1);
     }
+    if !open.is_empty() {
+        return Err(Error::InvalidJsonSyntax {
+            pos: end,
+            msg: "Mismatched container delimiters",
+        });
+    }
+    Ok(())
+}
+
+/// Skip whitespace and the comma after a value, if there is one.
+fn after_value(json: &[u8], pos: usize) -> usize {
+    let pos = skip_whitespace(json, pos);
+    if json.get(pos) == Some(&b',') {
+        return skip_whitespace(json, pos + 1);
+    }
+    pos
 }
 
 #[cfg(test)]

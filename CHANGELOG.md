@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A deeply nested document no longer overflows the stack, which aborted the whole
+  process, in `check_depth`, `check_document` and `measure_depth` (with a high or no
+  limit) or in `validate_unique_keys_deep`. None of them recurse any more, and
+  `validate_unique_keys_deep` reads the document once instead of once per level.
+  If several keys repeat, it now names the first in document order, and it refuses
+  some documents with mismatched brackets that it used to accept.
+- `merge_patch` and `merge_patch_at` refuse a patch whose objects nest more than 128
+  levels deep with `LimitExceeded` instead of overflowing the stack.
 - Infinite and NaN `f32`/`f64` values are written as `null`, as in `serde_json`.
   They used to be written as `inf` and `NaN`, which made the document invalid.
   JMESPath results that overflow (`sum`, `avg`, `abs`, ...) are `null` too.
