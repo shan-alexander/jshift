@@ -165,9 +165,17 @@ pub(crate) fn find_members(
 
 /// Helper that locates a JSON value byte-slice boundaries within a raw JSON buffer by its path.
 /// Returns a tuple of `(start_index, end_index)`.
+///
+/// The empty path is the root value, without the whitespace around it: callers
+/// look at the first and last byte of the span to tell what the value is.
 pub(crate) fn find_value_offsets(json: &[u8], path: &[PathSegment]) -> Result<(usize, usize), Error> {
     if path.is_empty() {
-        return Ok((0, json.len()));
+        let start = skip_whitespace(json, 0);
+        if start == json.len() {
+            // Nothing but whitespace, so there is no value to trim to.
+            return Ok((0, json.len()));
+        }
+        return Ok((start, scan_backwards_whitespace(json, json.len())));
     }
     if is_malformed(path) {
         return Err(Error::PathNotFound);
