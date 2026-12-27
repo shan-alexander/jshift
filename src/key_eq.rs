@@ -95,7 +95,10 @@ impl Iterator for Decoded<'_> {
 /// what it stands for.
 #[inline]
 pub(crate) fn escaped_key_is(wire: &[u8], literal: &[u8]) -> bool {
-    wire.len() > literal.len() && memchr::memchr(b'\\', wire).is_some() && key_is(wire, literal)
+    wire.len() > literal.len()
+        && memchr::memchr(b'\\', wire).is_some()
+        && literal != crate::path::MALFORMED_PATH.as_bytes()
+        && key_is(wire, literal)
 }
 
 /// Whether two on-wire key spellings name the same key.
