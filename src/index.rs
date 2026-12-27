@@ -268,6 +268,16 @@ impl ObjectKeyIndex {
             .map(|&(s, e)| (s as usize, e as usize))
     }
 
+    /// The first member whose escaped key decodes to `key`, for use after
+    /// [`get`](Self::get) misses.
+    fn get_escaped(&self, key: &str) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .filter(|(wire, _)| crate::key_eq::escaped_key_is(wire, key.as_bytes()))
+            .map(|(_, &(s, e))| (s as usize, e as usize))
+            .min()
+    }
+
     /// All keys (on-wire form).
     pub fn keys(&self) -> impl Iterator<Item = &[u8]> {
         self.entries.keys().map(|k| k.as_slice())
@@ -555,7 +565,7 @@ impl<'a> IndexedDocument<'a> {
             let PathSegment::Key(k) = path[plen] else {
                 continue;
             };
-            let Some((vs, _ve)) = table.get(k.as_bytes()) else {
+            let Some((vs, _ve)) = table.get(k.as_bytes()).or_else(|| table.get_escaped(k)) else {
                 // Key missing in map → treat as path not found (object was fully indexed).
                 return Err(Error::PathNotFound);
             };

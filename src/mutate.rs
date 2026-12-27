@@ -364,7 +364,7 @@ pub fn upsert_object_key(
     // correctly instead of inserting duplicates.
     let escaped_key = escape_json_key(key);
 
-    match find_object_member_offsets(json, path, escaped_key.as_bytes()) {
+    match find_object_member_offsets(json, path, escaped_key.as_bytes(), key.as_bytes()) {
         Ok((_key_start, val_start, val_end)) => {
             validate_span(json, val_start, val_end)?;
             return splice_range(json, val_start, val_end, new_value);
@@ -562,7 +562,7 @@ pub fn delete_key(json: &mut Vec<u8>, path: &[PathSegment], key: &str) -> Result
     // recorded opening-quote offset is used (avoids reverse-scan escape bugs).
     let escaped_key = escape_json_key(key);
     let (key_start, _val_start, val_end) =
-        find_object_member_offsets(json, path, escaped_key.as_bytes())?;
+        find_object_member_offsets(json, path, escaped_key.as_bytes(), key.as_bytes())?;
 
     // Preceding comma detection
     let mut prev_comma_pos = key_start;
@@ -791,7 +791,8 @@ pub fn rename_key(
     }
     let escaped_new = escape_json_key(new_key);
     // Refuse duplicate destination key.
-    if find_object_member_offsets(json, object_path, escaped_new.as_bytes()).is_ok() {
+    if find_object_member_offsets(json, object_path, escaped_new.as_bytes(), new_key.as_bytes())
+        .is_ok() {
         return Err(Error::InvalidJsonSyntax {
             pos: 0,
             msg: "rename_key: destination key already exists",
@@ -799,7 +800,7 @@ pub fn rename_key(
     }
     let escaped_old = escape_json_key(old_key);
     let (key_start, _val_start, _val_end) =
-        find_object_member_offsets(json, object_path, escaped_old.as_bytes())?;
+        find_object_member_offsets(json, object_path, escaped_old.as_bytes(), old_key.as_bytes())?;
     // key_start is opening quote of the key string.
     let key_content_start = key_start + 1;
     let key_end_quote = crate::scan::find_string_end(json, key_content_start)?;
