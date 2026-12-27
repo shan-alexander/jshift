@@ -255,8 +255,7 @@ where
 {
     for (source_index, src) in sources.into_iter().enumerate() {
         let buf = src.as_ref();
-        let mut record_index = 0usize;
-        for line in json_lines(buf) {
+        for (record_index, line) in json_lines(buf).enumerate() {
             f(
                 StreamPos {
                     source_index,
@@ -264,7 +263,6 @@ where
                 },
                 line,
             )?;
-            record_index += 1;
         }
     }
     Ok(())
@@ -411,8 +409,7 @@ where
     for (source_index, page) in pages.into_iter().enumerate() {
         let bytes = page.as_ref();
         let doc = TypedDocRef::from_slice(bytes);
-        let mut record_index = 0usize;
-        for item in doc.elems(items_path)? {
+        for (record_index, item) in doc.elems(items_path)?.enumerate() {
             let span = item?;
             f(
                 StreamPos {
@@ -421,7 +418,6 @@ where
                 },
                 span,
             )?;
-            record_index += 1;
         }
     }
     Ok(())

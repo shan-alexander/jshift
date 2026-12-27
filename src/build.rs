@@ -563,6 +563,23 @@ impl ObjectBuilder {
     pub fn len(&self) -> usize {
         self.buf.len()
     }
+
+    /// Whether no field has been written yet.
+    ///
+    /// `len() == 0` never holds, because the buffer always contains the opening
+    /// brace, so this reports on the contents instead.
+    ///
+    /// ```
+    /// use jshift::ObjectBuilder;
+    ///
+    /// let empty = ObjectBuilder::new();
+    /// assert!(empty.is_empty());
+    /// assert!(!empty.field("id", &1u64).is_empty());
+    /// ```
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.first
+    }
 }
 
 impl Default for ObjectBuilder {
@@ -718,9 +735,27 @@ impl ArrayBuilder {
         TypedDoc::from_vec(self.finish())
     }
 
+    /// Current unfinished buffer length (including opening `[`).
     #[inline]
     pub fn len(&self) -> usize {
         self.buf.len()
+    }
+
+    /// Whether no element has been written yet.
+    ///
+    /// `len() == 0` never holds, because the buffer always contains the opening
+    /// bracket, so this reports on the contents instead.
+    ///
+    /// ```
+    /// use jshift::ArrayBuilder;
+    ///
+    /// let empty = ArrayBuilder::new();
+    /// assert!(empty.is_empty());
+    /// assert!(!empty.item(&1u64).is_empty());
+    /// ```
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.first
     }
 }
 
@@ -798,7 +833,7 @@ mod tests {
             .field_if(false, "off", &true)
             .into_doc();
         assert_eq!(doc.get::<u64>("id").unwrap(), 1);
-        assert_eq!(doc.get::<bool>("ok").unwrap(), true);
+        assert!(doc.get::<bool>("ok").unwrap());
         assert_eq!(doc.get::<u64>("nums[1]").unwrap(), 2);
         assert_eq!(doc.get::<u64>("meta.v").unwrap(), 3);
         assert!(doc.is_null("meta.n").unwrap());

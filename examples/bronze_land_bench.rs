@@ -317,6 +317,7 @@ fn land_arrow_payload_ipc(pages: &[(u32, &[u8])], dir: &Path) -> LandSample {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // bench helper
 fn finish_product_batch(
     schema: Arc<Schema>,
     mut page_b: UInt32Builder,

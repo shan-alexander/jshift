@@ -230,7 +230,6 @@ fn main() {
         let mut j = base.clone();
         let mut m = CatalogMeta::mutator(&mut j);
         m.append_tags("extra").unwrap();
-        drop(m);
         j
     };
 
@@ -238,7 +237,6 @@ fn main() {
         let mut json = base.clone();
         let mut m = CatalogMeta::mutator(&mut json);
         m.delete_status().unwrap();
-        drop(m);
         assert!(CatalogMeta::read_from_json(&json).is_err());
     });
     let s_del_status = time_it(iters, 1, || {
@@ -251,7 +249,6 @@ fn main() {
         let mut json = base_two_tags.clone();
         let mut m = CatalogMeta::mutator(&mut json);
         m.delete_tags_at(0).unwrap();
-        drop(m);
         let meta = CatalogMeta::read_from_json(&json).unwrap();
         assert_eq!(meta.tags, vec!["extra".to_string()]);
     });

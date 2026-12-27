@@ -100,7 +100,7 @@ pub fn deny_unknown_keys(
             found: "escaped key",
             pos: Some(start),
         })?;
-        if !allowed.iter().any(|&a| a == key) {
+        if !allowed.contains(&key) {
             return Err(Error::UnknownField {
                 path: if object_path.is_empty() {
                     key.to_string()

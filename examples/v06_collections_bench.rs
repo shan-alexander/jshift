@@ -286,6 +286,7 @@ fn main() {
         let s_own = mean_ns(iters_med.min(40), || {
             #[derive(serde::Deserialize)]
             struct P {
+                #[allow(dead_code)] // decoded to measure the cost, never read
                 id: u64,
             }
             #[derive(serde::Deserialize)]

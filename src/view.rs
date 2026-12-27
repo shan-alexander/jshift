@@ -183,7 +183,7 @@ pub fn build_schema_bytes<T: JsonView>(view: &T) -> Result<Vec<u8>, Error> {
 /// }).unwrap();
 /// assert_eq!(sum, 3);
 /// ```
-pub fn project_view_each<T, F>(json: &[u8], array_path: &str, mut f: F) -> Result<(), Error>
+pub fn project_view_each<T, F>(json: &[u8], array_path: &str, f: F) -> Result<(), Error>
 where
     T: JsonView,
     F: FnMut(T) -> Result<(), Error>,
@@ -191,7 +191,7 @@ where
     use crate::view_list::ViewList;
     let doc = crate::typed_doc::TypedDocRef::from_slice(json);
     let list = ViewList::<T>::from_doc(&doc, array_path)?;
-    list.each(|v| f(v))
+    list.each(f)
 }
 
 /// Collect array elements as `Vec<T: JsonView>` (explicit owned collect).

@@ -6,7 +6,7 @@
 //!
 //! # Low-level notes
 //!
-//! * `each_*` / `collect_projected` walk the array **once** via [`ArrayElems`]
+//! * `each_*` / `collect_projected` walk the array **once** via `ArrayElems`
 //!   — no intermediate `Vec<&[u8]>` of all spans.
 //! * Prefer `each_field` over `collect_owned` when you only need one path per
 //!   element (avoids full `JsonView` decode).

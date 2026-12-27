@@ -16,21 +16,22 @@
 //!
 //! | Job | Prefer | Avoid for this job |
 //! | --- | --- | --- |
-//! | **Hot path:** 1–few fields (`id`, `seq`, flag) | [`JsonDoc::get`] / [`each_get`](JsonDoc::each_get) / [`find_value`] | Full [`JsonView`] card, `Value` |
-//! | **Ingest / stage tables** (cols + optional `raw_json`) | [`each_with`](JsonDoc::each_with) + [`find_value`] (static [`PathSegment`]s); raw = element span | `JsonView` multi-string card as the hot loop |
-//! | **Domain object** (handler, business logic, open mutate) | `#[derive(JsonView)]` + [`read_from`](JsonView::read_from) / [`write_into`](JsonView::write_into) | Hand-rolled `find_value` soup for 20 fields |
+//! | **Hot path:** 1–few fields (`id`, `seq`, flag) | [`JsonDoc::get`] / [`each_get`](crate::JsonDoc::each_get) / [`find_value`] | Full [`JsonView`] card, `Value` |
+//! | **Ingest / stage tables** (cols + optional `raw_json`) | [`each_with`](crate::JsonDoc::each_with) + [`find_value`] (static [`PathSegment`]s); raw = element span | `JsonView` multi-string card as the hot loop |
+//! | **Domain object** (handler, business logic, open mutate) | `#[derive(JsonView)]` + [`read_from`](crate::JsonView::read_from) / [`write_into`](crate::JsonView::write_into) | Hand-rolled `find_value` soup for 20 fields |
 //! | **Thin JSON out** (drop variants/images) | [`project`] / [`project_jmespath`] / [`ProjectPlan`] | Deserialize full tree then re-serialize |
 //! | **Archive bronze** (exact wire bytes) | Write the buffer; hold [`TypedDoc`] if you need paths later | Parsing into Arrow “for storage” if you only need raw |
 //! | **Paginated / multi-file / JSONL** | [`for_each_page_items`], [`for_each_jsonl_multi`], [`JsonlDecoder`] | Concatenate pages into one mega-buffer |
-//! | **HTTP body → view** (axum) | feature `axum`: [`JshiftJson`](crate::JshiftJson) / [`JshiftDoc`](crate::JshiftDoc) | `Json<Value>` then convert |
-//! | **Must satisfy `Deserialize`** | feature `serde`: [`AsJshiftView`](crate::AsJshiftView) — see [serde bridge guide](crate::serde_bridge_guide) | Implementing `Deserialize` on every jshift type by default |
+//! | **HTTP body → view** (axum) | feature `axum`: `JshiftJson` / `JshiftDoc` | `Json<Value>` then convert |
+//! | **Must satisfy `Deserialize`** | feature `serde`: `AsJshiftView` — see the `serde_bridge_guide` module | Implementing `Deserialize` on every jshift type by default |
 //! | **Externally tagged enums** | `#[derive(JsonView)]` default, or [`read_external_*`](crate::read_external) | `Value` match on tags |
 //! | **Internally / adjacent / untagged enums** | `#[json(tag = …)]` / `content` / `untagged` (0.7+) — see [`crate::enums`] | Assuming only external exists |
 //!
 //! [`JsonDoc::get`]: crate::JsonDoc::get
+//! [`JsonView`]: trait@crate::JsonView
 //! [`find_value`]: crate::find_value
 //! [`PathSegment`]: crate::PathSegment
-//! [`project`]: crate::project
+//! [`project`]: fn@crate::project
 //! [`project_jmespath`]: crate::project_jmespath
 //! [`ProjectPlan`]: crate::ProjectPlan
 //! [`TypedDoc`]: crate::TypedDoc
@@ -108,9 +109,14 @@
 //! | **Adjacent** | `{"t":"Click","c":{…}}` | `#[json(tag = "t", content = "c")]` |
 //! | **Untagged** | try variants in order | `#[json(untagged)]` |
 //!
-//! Free functions: [`read_external`](crate::read_external),
-//! [`read_internal`](crate::read_internal), [`read_adjacent`](crate::read_adjacent),
-//! [`read_untagged`](crate::read_untagged). Module overview: [`crate::enums`].
+//! Free functions: [`read_external`],
+//! [`read_internal`], [`read_adjacent`],
+//! [`read_untagged`]. Module overview: [`crate::enums`].
+//!
+//! [`read_external`]: crate::read_external
+//! [`read_internal`]: crate::read_internal
+//! [`read_adjacent`]: crate::read_adjacent
+//! [`read_untagged`]: crate::read_untagged
 //!
 //! # Feature flags (keep core light)
 //!

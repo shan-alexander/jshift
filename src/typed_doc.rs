@@ -1190,7 +1190,7 @@ mod tests {
     fn get_and_get_str() {
         let doc = TypedDoc::from_slice(br#"{"status":"ok","n":42,"flag":true}"#);
         assert_eq!(doc.get::<u64>("n").unwrap(), 42);
-        assert_eq!(doc.get::<bool>("flag").unwrap(), true);
+        assert!(doc.get::<bool>("flag").unwrap());
         assert_eq!(doc.get_str("status").unwrap(), "ok");
         assert_eq!(doc.get_raw("n").unwrap(), b"42");
     }
@@ -1256,7 +1256,7 @@ mod tests {
         assert_eq!(doc.get_str("status").unwrap(), "accepted");
         assert_eq!(doc.get::<u64>("score").unwrap(), 99);
         assert!(doc.get_raw("id").is_err());
-        assert_eq!(doc.get::<bool>("extra").unwrap(), true);
+        assert!(doc.get::<bool>("extra").unwrap());
     }
 
     #[test]
@@ -1293,7 +1293,7 @@ mod tests {
         assert_eq!(v.id, 1);
         doc.write_view(&IdOnly { id: 9 }).unwrap();
         assert_eq!(doc.get::<u64>("id").unwrap(), 9);
-        assert_eq!(doc.get::<bool>("keep").unwrap(), true);
+        assert!(doc.get::<bool>("keep").unwrap());
     }
 
     #[test]

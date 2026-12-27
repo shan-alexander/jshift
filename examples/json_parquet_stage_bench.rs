@@ -170,7 +170,7 @@ fn make_product(page: u32, i: usize, noise: usize) -> Vec<u8> {
             &ArrayBuilder::new()
                 .object(|o| {
                     o.field("id", &(id * 10))
-                        .field("price", &format!("19.99"))
+                        .field("price", "19.99")
                         .field("sku", &format!("SKU-{id}"))
                         .field("available", &true)
                         .field("noise", &blob)
@@ -240,6 +240,7 @@ impl StageBuilders {
         }
     }
 
+#[allow(clippy::too_many_arguments)] // bench helper
     fn push(
         &mut self,
         page: u32,

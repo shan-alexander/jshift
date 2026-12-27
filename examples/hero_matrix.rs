@@ -214,7 +214,7 @@ fn bench_find_target(json: &[u8], key_first: bool) -> Eng {
     let j = time_it(iters, warm, || {
         assert_eq!(jshift::find_value(json, &path).unwrap(), b"123456");
     });
-    let se = time_it(iters.max(4).min(12), warm.min(2), || {
+    let se = time_it(iters.clamp(4, 12), warm.min(2), || {
         let v: serde_json::Value = serde_json::from_slice(json).unwrap();
         assert_eq!(v["target"].as_u64().unwrap(), 123456);
     });
@@ -244,7 +244,7 @@ fn bench_mutate_target(json_src: &[u8]) -> Eng {
         jshift::mutate_value(&mut buf, &path, b"654321").unwrap();
         assert!(jshift::find_value(&buf, &path).unwrap() == b"654321");
     });
-    let se = time_it(iters.max(3).min(10), warm.min(1), || {
+    let se = time_it(iters.clamp(3, 10), warm.min(1), || {
         let mut v: serde_json::Value = serde_json::from_slice(json_src).unwrap();
         v["target"] = serde_json::json!(654321);
         let out = serde_json::to_vec(&v).unwrap();
@@ -268,7 +268,7 @@ fn bench_find_product0(json: &[u8]) -> Eng {
     let j = time_it(iters, warm, || {
         assert_eq!(jshift::find_value(json, &path).unwrap(), expect.as_slice());
     });
-    let se = time_it(iters.max(3).min(8), 1, || {
+    let se = time_it(iters.clamp(3, 8), 1, || {
         let v: serde_json::Value = serde_json::from_slice(json).unwrap();
         assert_eq!(v["products"][0]["title"].as_str().unwrap(), expect_str);
     });
@@ -304,21 +304,21 @@ fn bench_find_product_mid(json: &[u8], mid: usize) -> (Eng, Eng) {
 
     let mut doc = jshift::IndexedDocument::empty(json);
     doc.index_array_str("products").unwrap();
-    let j_idx = time_it(iters.max(20).min(100), 5, || {
+    let j_idx = time_it(iters.clamp(20, 100), 5, || {
         assert_eq!(doc.find(&path).unwrap(), expect.as_slice());
     });
 
-    let se = time_it(iters.max(2).min(6), 1, || {
+    let se = time_it(iters.clamp(2, 6), 1, || {
         let v: serde_json::Value = serde_json::from_slice(json).unwrap();
         assert_eq!(
             v["products"][mid]["title"].as_str().unwrap(),
             expect_str
         );
     });
-    let g = time_it(iters.max(4).min(12), 1, || {
+    let g = time_it(iters.clamp(4, 12), 1, || {
         assert_eq!(gjson::get(s, &gpath).str(), expect_str);
     });
-    let so = time_it(iters.max(4).min(12), 1, || {
+    let so = time_it(iters.clamp(4, 12), 1, || {
         // sonic pointer needs compile-time for pointer! macro - use get with path string via Value if needed
         // Use sonic_rs::get with pointer from runtime - pointer! only static
         // Fallback: sonic from_slice and index
@@ -352,11 +352,11 @@ fn bench_project_cards(json: &[u8]) -> Eng {
     let mut doc = jshift::IndexedDocument::empty(json);
     doc.index_for_plan(&plan).unwrap();
 
-    let j = time_it(iters.max(3).min(15), warm.min(2), || {
+    let j = time_it(iters.clamp(3, 15), warm.min(2), || {
         let out = jshift::project_indexed(&doc, &plan).unwrap();
         assert!(out.starts_with(b"["));
     });
-    let se = time_it(iters.max(2).min(6), 1, || {
+    let se = time_it(iters.clamp(2, 6), 1, || {
         let v: serde_json::Value = serde_json::from_slice(json).unwrap();
         let cards: Vec<_> = v["products"]
             .as_array()
@@ -373,7 +373,7 @@ fn bench_project_cards(json: &[u8]) -> Eng {
         assert!(out.starts_with(b"["));
     });
     let s = std::str::from_utf8(json).unwrap();
-    let g = time_it(iters.max(3).min(10), 1, || {
+    let g = time_it(iters.clamp(3, 10), 1, || {
         let products = gjson::get(s, "products");
         let mut out = String::from("[");
         let mut first = true;
@@ -392,7 +392,7 @@ fn bench_project_cards(json: &[u8]) -> Eng {
         out.push(']');
         assert!(out.len() > 2);
     });
-    let so = time_it(iters.max(2).min(6), 1, || {
+    let so = time_it(iters.clamp(2, 6), 1, || {
         let val: sonic_rs::Value = sonic_rs::from_slice(json).unwrap();
         let products = val["products"].as_array().unwrap();
         let mut cards = sonic_rs::Array::with_capacity(products.len());
@@ -425,7 +425,7 @@ fn bench_project_first_card(json: &[u8]) -> Eng {
         let out = jshift::project(json, &plan).unwrap();
         assert!(out.windows(2).any(|w| w == b"id") || out.len() > 2);
     });
-    let se = time_it(iters.max(3).min(10), 1, || {
+    let se = time_it(iters.clamp(3, 10), 1, || {
         let v: serde_json::Value = serde_json::from_slice(json).unwrap();
         let p = &v["products"][0];
         let out = serde_json::to_vec(&serde_json::json!({
