@@ -183,6 +183,72 @@ fn fn_merge() {
     assert_eq!(jp(j, "merge(a, b)"), br#"{"x":1,"y":2}"#);
 }
 
+#[test]
+fn fn_merge_writes_a_shared_key_once_with_the_later_value() {
+    let j = br#"{}"#;
+    // The later argument wins, and the key is written only once, so reading
+    // the key back (which takes the first of two duplicates) finds that value.
+    assert_eq!(jp(j, "merge(`{\"a\": 1}`, `{\"a\": 2}`)"), br#"{"a":2}"#);
+    assert_eq!(jp(j, "merge(`{\"a\": 1}`, `{\"a\": 2}`).a"), b"2");
+    assert_eq!(
+        jp(j, "keys(merge(`{\"a\": 1}`, `{\"a\": 2}`))"),
+        br#"["a"]"#
+    );
+    // The key keeps the place where it first appeared.
+    assert_eq!(
+        jp(
+            j,
+            "merge(`{\"a\": 1, \"b\": 2}`, `{\"a\": 2, \"c\": 3}`, `{\"d\": 4}`)"
+        ),
+        br#"{"a":2,"b":2,"c":3,"d":4}"#
+    );
+    assert_eq!(
+        jp(j, "merge(`{\"a\": 1, \"b\": 2}`, `{\"b\": 3, \"a\": 4}`)"),
+        br#"{"a":4,"b":3}"#
+    );
+    // A key repeated inside one argument: the last one counts.
+    assert_eq!(
+        jp(j, "merge(`{\"a\": 1, \"a\": 5}`, `{\"b\": 2}`)"),
+        br#"{"a":5,"b":2}"#
+    );
+    // Merge is shallow: the later value replaces the earlier one whole.
+    assert_eq!(jp(j, "merge(`{\"a\": {\"x\": 1}}`, `{\"a\": 2}`).a"), b"2");
+    // Arguments that are not objects are still skipped.
+    assert_eq!(
+        jp(j, "merge(`{\"b\": 1}`, null, `{\"c\": 2}`)"),
+        br#"{"b":1,"c":2}"#
+    );
+    assert_eq!(jp(j, "merge()"), b"{}");
+}
+
+#[test]
+fn fn_merge_treats_escaped_spellings_of_a_key_as_the_same_key() {
+    let j = br#"{}"#;
+    // "\u0061" and "a" are the same key. The merged key is written as "a",
+    // so looking it up as a finds the later value.
+    assert_eq!(
+        jp(j, r#"merge(`{"a": 1}`, `{"\u0061": 2}`)"#),
+        br#"{"a":2}"#
+    );
+    assert_eq!(jp(j, r#"merge(`{"a": 1}`, `{"\u0061": 2}`).a"#), b"2");
+    assert_eq!(
+        jp(j, r#"merge(`{"\u0061": 1}`, `{"a": 2}`)"#),
+        br#"{"a":2}"#
+    );
+    assert_eq!(jp(j, r#"merge(`{"\u0061": 1}`, `{"a": 2}`).a"#), b"2");
+    assert_eq!(
+        jp(j, r#"merge(`{"a b": 1}`, `{"a\u0020b": 2}`)"#),
+        br#"{"a b":2}"#
+    );
+    // A key that is only ever written with an escape keeps its spelling.
+    assert_eq!(jp(j, r#"merge(`{"\u0061": 1}`)"#), br#"{"\u0061":1}"#);
+    // A literal backslash is not an escape of "a": these are different keys.
+    assert_eq!(
+        jp(j, r#"merge(`{"\\u0061": 1}`, `{"a": 2}`)"#),
+        br#"{"\\u0061":1,"a":2}"#
+    );
+}
+
 // ─── Higher-order: map / sort_by / group_by ──────────────────────────────────
 
 #[test]

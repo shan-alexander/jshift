@@ -2342,25 +2342,96 @@ fn emit_call(
             Ok(())
         }
         "merge" => {
-            // shallow merge of objects
-            out.emit_byte(b'{')?;
-            let mut first = true;
+            // Shallow merge of objects. A key that appears more than once is
+            // written once, where it first appeared, with the value of its
+            // last appearance, so the later argument wins.
+            let mut objects: Vec<Vec<u8>> = Vec::with_capacity(args.len());
             for a in args {
                 let v = eval_buf(json, start, end, a, ctx)?;
-                let t = trim_json(&v);
-                if !t.starts_with(b"{") {
-                    continue;
+                if trim_json(&v).starts_with(b"{") {
+                    objects.push(v);
                 }
-                let (_, members, _) = collect_object_members(t, 0, t.len())?;
-                for m in members {
-                    if !first {
-                        out.emit_byte(b',')?;
+            }
+            // One member of one argument: which argument, the quoted key span,
+            // and the value span.
+            struct MergeMember {
+                object: usize,
+                key: (usize, usize),
+                value: (usize, usize),
+            }
+            let mut members: Vec<MergeMember> = Vec::new();
+            for (oi, v) in objects.iter().enumerate() {
+                let t = trim_json(v);
+                let (_, found, _) = collect_object_members(t, 0, t.len())?;
+                for m in found {
+                    members.push(MergeMember {
+                        object: oi,
+                        key: m.key_span,
+                        value: (m.val_start, m.val_end),
+                    });
+                }
+            }
+            // The key between its quotes.
+            let key_of = |m: &MergeMember| {
+                let (ks, ke) = m.key;
+                &trim_json(&objects[m.object])[ks + 1..ke - 1]
+            };
+            // Winners, in the order their key first appeared.
+            let mut winners: Vec<usize> = Vec::with_capacity(members.len());
+            let mut any_escape = false;
+            for (i, m) in members.iter().enumerate() {
+                let key = key_of(m);
+                let escaped = memchr::memchr(b'\\', key).is_some();
+                any_escape |= escaped;
+                let mut slot = None;
+                for (w, &j) in winners.iter().enumerate() {
+                    let other = key_of(&members[j]);
+                    let same = if any_escape {
+                        crate::key_eq::same_key(other, key)
+                    } else {
+                        other == key
+                    };
+                    if same {
+                        slot = Some(w);
+                        break;
                     }
-                    out.emit_bytes(&t[m.key_span.0..m.key_span.1])?;
-                    out.emit_byte(b':')?;
-                    out.emit_bytes(&t[m.val_start..m.val_end])?;
-                    first = false;
                 }
+                match slot {
+                    Some(w) => winners[w] = i,
+                    None => winners.push(i),
+                }
+            }
+            out.emit_byte(b'{')?;
+            for (n, &i) in winners.iter().enumerate() {
+                if n > 0 {
+                    out.emit_byte(b',')?;
+                }
+                let m = &members[i];
+                let t = trim_json(&objects[m.object]);
+                let (ks, ke) = m.key;
+                let (vs, ve) = m.value;
+                // Keys that decode alike but are spelled differently (such as
+                // "a" and "\u0061") are one key. Write it so that a lookup by
+                // the plain spelling, which compares the bytes on the wire,
+                // finds it: use whichever spelling of it has no escape.
+                let key = key_of(m);
+                let plain = if memchr::memchr(b'\\', key).is_some() {
+                    members.iter().map(key_of).find(|k| {
+                        memchr::memchr(b'\\', k).is_none() && crate::key_eq::same_key(k, key)
+                    })
+                } else {
+                    None
+                };
+                match plain {
+                    Some(k) => {
+                        out.emit_byte(b'"')?;
+                        out.emit_bytes(k)?;
+                        out.emit_byte(b'"')?;
+                    }
+                    None => out.emit_bytes(&t[ks..ke])?,
+                }
+                out.emit_byte(b':')?;
+                out.emit_bytes(&t[vs..ve])?;
             }
             out.emit_byte(b'}')?;
             Ok(())
