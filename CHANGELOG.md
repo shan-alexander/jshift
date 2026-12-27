@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `ObjectBuilder::is_empty` and `ArrayBuilder::is_empty`.
+- Opt-in strict mode: `validate_document` (full RFC 8259, depth and size
+  limits), `find_value_strict`, `mutate_value_strict`, `upsert_at_path_strict`
+  and `delete_key_strict`, which refuse invalid documents, invalid replacement
+  values and duplicate keys on the path, leaving the buffer unchanged on error.
+- Docs: the default path functions now say that they do not validate and that
+  they use the first of two duplicate keys.
 
 ## [0.7.0] - 2026-07-22
 

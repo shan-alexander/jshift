@@ -17,6 +17,11 @@ use crate::scan::{
 /// [`mutate_value_checked`] when you want a structural sniff of `new_value`, or
 /// [`crate::ToJsonBytes`] to build values safely.
 ///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`mutate_value_strict`](crate::mutate_value_strict) for input you do not trust.
+///
 /// # Examples
 /// ```
 /// use jshift::{mutate_value, parse_path};
@@ -398,6 +403,11 @@ pub fn upsert_object_key(
 ///   are only allowed as the **final** segment (and the parent array must already exist).
 /// - Root document must be an object when creating top-level keys (`{}` is fine).
 ///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`upsert_at_path_strict`](crate::upsert_at_path_strict) for input you do not trust.
+///
 /// # Examples
 /// ```
 /// use jshift::{upsert_at_path, parse_path, find_value};
@@ -519,6 +529,11 @@ fn is_object_empty(json: &[u8], start: usize, end: usize) -> Result<bool, Error>
 /// Automatically adjusts commas surrounding the deleted key-value pair, then
 /// trims adjacent whitespace so results stay tidy (e.g. `{}` instead of `{ }`,
 /// no leading space after `{` / before `}`).
+///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`delete_key_strict`](crate::delete_key_strict) for input you do not trust.
 ///
 /// # Cost on large buffers
 ///

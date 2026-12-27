@@ -70,6 +70,10 @@
 //! * **When to use what:** [`api_guide`] — ingest vs `JsonView` vs project vs raw land.
 //! * **Batch mutate:** [`MutateOp`] / [`BatchPlan`] / [`apply_ops`]; [`rename_key`],
 //!   [`merge_object_shallow`].
+//! * **Strict mode (opt-in):** [`validate_document`], [`find_value_strict`],
+//!   [`mutate_value_strict`], [`upsert_at_path_strict`], [`delete_key_strict`].
+//!   **The default path functions do not validate, and act on the first of two
+//!   duplicate keys.**
 //! * **Validate:** [`require_paths`], [`deny_unknown_keys`], [`validate_closed`] /
 //!   [`validate_open`] (no DOM).
 //! * **Shared buffers:** [`SharedDocument`] (`Arc<[u8]>`) for read-heavy fan-out.
@@ -289,6 +293,7 @@ mod error;
 mod flatten;
 mod index;
 mod jsonl;
+mod key_eq;
 mod limits;
 mod map_view;
 mod merge_patch;
@@ -299,6 +304,7 @@ mod path;
 mod project;
 mod raw;
 mod scan;
+mod strict;
 mod typed_doc;
 mod validate;
 mod view;
@@ -312,6 +318,10 @@ mod axum_ext;
 #[cfg(feature = "serde")]
 pub mod serde_bridge_guide;
 
+pub use strict::{
+    delete_key_strict, find_value_strict, mutate_value_strict, upsert_at_path_strict,
+    validate_document,
+};
 pub use batch::{apply_ops, set_at, upsert_at, BatchPlan, MutateOp};
 pub use build::{
     array_from_iter, build_array, build_object, object_from_iter, ArrayBuilder, JsonWriter,
