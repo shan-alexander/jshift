@@ -669,7 +669,7 @@ pub fn delete_index(json: &mut Vec<u8>, path: &[PathSegment], index: usize) -> R
 ///
 /// Leaves braces/brackets and other non-ws tokens untouched. This collapses
 /// leftovers like `{ "k":1}` → `{"k":1}` and `{ }` → `{}` after member removal.
-fn expand_delete_whitespace(json: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+pub(crate) fn expand_delete_whitespace(json: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
     while start > 0 && matches!(json[start - 1], b' ' | b'\t' | b'\n' | b'\r') {
         start -= 1;
     }
@@ -760,7 +760,7 @@ pub fn mutate_values(
     for &(start, end, _) in &spans {
         validate_span(json, start, end)?;
     }
-    splice_many(json, &spans, edits);
+    splice_many(json, &spans, |edit| edits[edit].1);
     Ok(())
 }
 
@@ -812,11 +812,12 @@ fn locate_siblings(
 }
 
 /// Move the bytes between the edited spans to their final places, then write the
-/// new values. `spans` is sorted and does not overlap.
-fn splice_many(
+/// new values. `spans` is sorted and does not overlap; its third field is what
+/// `value_of` is asked for.
+pub(crate) fn splice_many<'v>(
     json: &mut Vec<u8>,
     spans: &[(usize, usize, usize)],
-    edits: &[(&[PathSegment], &[u8])],
+    value_of: impl Fn(usize) -> &'v [u8],
 ) {
     let old_len = json.len();
     // Each unchanged run after a span: (old start, old end, new start).
@@ -824,7 +825,7 @@ fn splice_many(
     let (mut removed, mut added) = (0usize, 0usize);
     for (n, &(start, end, edit)) in spans.iter().enumerate() {
         removed += end - start;
-        added += edits[edit].1.len();
+        added += value_of(edit).len();
         let next = spans.get(n + 1).map_or(old_len, |s| s.0);
         runs.push((end, next, end + added - removed));
     }
@@ -844,7 +845,7 @@ fn splice_many(
     }
     let (mut removed, mut added) = (0usize, 0usize);
     for &(start, end, edit) in spans {
-        let value = edits[edit].1;
+        let value = value_of(edit);
         let at = start + added - removed;
         json[at..at + value.len()].copy_from_slice(value);
         removed += end - start;
@@ -972,6 +973,9 @@ pub fn rename_key(
 ///
 /// `path` empty = merge into the document root (must be an object).
 ///
+/// The object is scanned once, every byte moves at most once, and on error
+/// `json` is unchanged. If the patch repeats a key, the last one counts.
+///
 /// # Examples
 /// ```
 /// use jshift::merge_object_shallow;
@@ -985,104 +989,12 @@ pub fn merge_object_shallow(
     path: &[PathSegment],
     patch: &[u8],
 ) -> Result<(), Error> {
-    let (obj_start, _obj_end) = find_value_offsets(json, path)?;
-    if obj_start >= json.len() || json[obj_start] != b'{' {
+    let (obj_start, obj_end) = find_value_offsets(json, path)?;
+    if json.get(obj_start) != Some(&b'{') {
         return Err(Error::TypeMismatch {
             expected: "object",
             found: "primitive/array",
         });
     }
-
-    // Collect patch entries first (patch is immutable; target may reallocate).
-    let entries = collect_object_entries(patch)?;
-    for (key, value) in entries {
-        upsert_object_key(json, path, &key, &value)?;
-    }
-    Ok(())
-}
-
-/// Walk a JSON object buffer into owned (logical key, value bytes) pairs.
-fn collect_object_entries(patch: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    use crate::scan::find_string_end;
-
-    let start = skip_whitespace(patch, 0);
-    if start >= patch.len() || patch[start] != b'{' {
-        return Err(Error::TypeMismatch {
-            expected: "object",
-            found: "primitive/array",
-        });
-    }
-    let end = skip_value(patch, start)?;
-    let mut pos = skip_whitespace(patch, start + 1);
-    let mut entries = Vec::new();
-    if pos < end && patch[pos] == b'}' {
-        return Ok(entries);
-    }
-    loop {
-        pos = skip_whitespace(patch, pos);
-        if pos >= end {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Unexpected EOF in merge patch object",
-            });
-        }
-        if patch[pos] == b'}' {
-            break;
-        }
-        if patch[pos] != b'"' {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected object key in merge patch",
-            });
-        }
-        let key_content_start = pos + 1;
-        let key_end = find_string_end(patch, key_content_start)?;
-        let key_raw = &patch[key_content_start..key_end];
-        let key = if !key_raw.contains(&b'\\') {
-            std::str::from_utf8(key_raw)
-                .map_err(|_| Error::TypeMismatch {
-                    expected: "utf-8 key",
-                    found: "invalid utf-8",
-                })?
-                .to_string()
-        } else {
-            let mut lit = Vec::with_capacity(key_raw.len() + 2);
-            lit.push(b'"');
-            lit.extend_from_slice(key_raw);
-            lit.push(b'"');
-            crate::convert::from_json_string(&lit).ok_or(Error::TypeMismatch {
-                expected: "string key",
-                found: "invalid escape",
-            })?
-        };
-        pos = skip_whitespace(patch, key_end + 1);
-        if pos >= end || patch[pos] != b':' {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected colon in merge patch",
-            });
-        }
-        pos = skip_whitespace(patch, pos + 1);
-        let val_start = pos;
-        let val_end = skip_value(patch, val_start)?;
-        entries.push((key, patch[val_start..val_end].to_vec()));
-        pos = skip_whitespace(patch, val_end);
-        if pos >= end {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Unexpected EOF after merge patch value",
-            });
-        }
-        if patch[pos] == b',' {
-            pos += 1;
-        } else if patch[pos] == b'}' {
-            break;
-        } else {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected comma or '}' in merge patch",
-            });
-        }
-    }
-    Ok(entries)
+    crate::merge_patch::merge_object(json, obj_start, obj_end, patch, false)
 }

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `merge_patch`, `merge_patch_at` and `merge_object_shallow` leave the document
+  unchanged when they return an error. A patch that was broken part way through
+  (or a broken document) used to be applied up to that point: `[1,2]` became `{}`.
 - `merge_patch` no longer erases a document that starts with whitespace. It took
   the first byte for the root value, saw no `{`, and replaced everything with
   `{}` before merging.
@@ -39,11 +42,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `derive` now declare it).
 
 ### Performance
+- `merge_patch` and `merge_object_shallow` scan each object once and move each byte
+  at most once, instead of once per key. Naming 100 of 1000 members is about 100
+  times faster; a one-key patch is up to four times faster.
 - Skipping long objects, arrays and strings is about three times faster (64-byte
   blocks, safe Rust), which speeds up finding or editing anything that comes
   after them. Short containers are scanned as before.
 - Replacing a value with a much longer or shorter one moves the tail once
   instead of rotating it.
+
+### Changed
+- A merge patch that repeats a key uses only the last value. Two objects under
+  the same key used to be merged one after the other.
 
 ### Added
 - `mutate_values`: several edits in one call. Edits to keys of one object are

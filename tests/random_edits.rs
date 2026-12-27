@@ -524,3 +524,29 @@ fn every_value_is_found_at_its_path() {
         }
     }
 }
+
+#[test]
+fn a_damaged_patch_or_document_is_merged_whole_or_not_at_all() {
+    let mut refused = 0;
+    for seed in 0..SEEDS {
+        let rng = &mut Rng::new(seed);
+        let (mut json, _) = document(rng);
+        let members = Value::Object(object(rng, 3));
+        let mut patch = printed(rng, &members);
+        // Lose one byte somewhere.
+        let damaged = if rng.one_in(2) { &mut json } else { &mut patch };
+        damaged.remove(rng.below(damaged.len()));
+        let before = json.clone();
+        let shallow = rng.one_in(2);
+        let result = if shallow {
+            merge_object_shallow(&mut json, &[], &patch)
+        } else {
+            merge_patch_at(&mut json, &[], &patch)
+        };
+        if result.is_err() {
+            refused += 1;
+            assert!(json == before, "seed {seed}: changed, though it returned {result:?}");
+        }
+    }
+    assert!(refused > SEEDS / 10, "{refused}");
+}
