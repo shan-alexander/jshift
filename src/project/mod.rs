@@ -46,6 +46,7 @@
 //! Null semantics: missing paths / failed projections emit JSON `null` under
 //! default [`MissingPolicy::Skip`]; hard failures use [`crate::Error::Jmespath`].
 
+mod compare;
 mod emit;
 mod focus;
 mod jmespath;
