@@ -1,3 +1,6 @@
+use std::io::Write as _;
+
+use crate::key_eq::hex4;
 use crate::scan::{skip_value, skip_whitespace};
 
 /// Trait implemented by types that can be parsed directly from a raw JSON byte slice.
@@ -7,6 +10,23 @@ use crate::scan::{skip_value, skip_whitespace};
 /// (`\"`, `\\`, `\n`, `\uXXXX`, surrogate pairs, …). Non-string slices are decoded
 /// as UTF-8 text as-is (useful for numbers and bare tokens). Prefer
 /// [`from_json_string`] when you only want quoted-string semantics.
+///
+/// # Numbers
+/// Number types accept what JSON calls a number and nothing else: `+5`, `007`,
+/// `.5`, `5.`, `inf` and `NaN` are refused although [`str::parse`] takes some or
+/// all of them. A number that does not fit the type is refused too, including one
+/// too large for a float (`1e400` as `f64`), which would otherwise be read as
+/// infinity.
+///
+/// ```
+/// use jshift::FromJsonSlice;
+///
+/// assert_eq!(f64::from_json_slice(b"-1.5e3"), Some(-1500.0));
+/// assert_eq!(f64::from_json_slice(b"inf"), None);
+/// assert_eq!(f64::from_json_slice(b"1e400"), None);
+/// assert_eq!(u8::from_json_slice(b"+5"), None);
+/// assert_eq!(u8::from_json_slice(b"300"), None);
+/// ```
 pub trait FromJsonSlice: Sized {
     /// Attempts to parse an instance of `Self` from the provided raw JSON byte slice.
     fn from_json_slice(slice: &[u8]) -> Option<Self>;
@@ -104,11 +124,36 @@ impl<T: FromJsonSlice> FromJsonSlice for Vec<T> {
     }
 }
 
-macro_rules! impl_from_json_numeric {
+/// Whether `slice` starts the way `str::parse` allows for integers but JSON does
+/// not: a plus sign, or a zero before other digits. `parse` refuses the rest.
+#[inline]
+fn is_rust_only_integer(slice: &[u8]) -> bool {
+    matches!(slice, [b'+', ..] | [b'0', _, ..] | [b'-', b'0', _, ..])
+}
+
+/// The same for floats, where `str::parse` also takes words (`inf`, `NaN`) and a
+/// point without a digit on each side. Looks no further than the point: digits
+/// and exponent after it follow the same rules in both.
+#[inline]
+fn is_rust_only_float(slice: &[u8]) -> bool {
+    let digits = slice.strip_prefix(b"-").unwrap_or(slice);
+    match digits {
+        [b'0', b'0'..=b'9', ..] => return true,
+        [b'0'..=b'9', ..] => {}
+        _ => return true,
+    }
+    let whole = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    digits.get(whole) == Some(&b'.') && !digits.get(whole + 1).is_some_and(u8::is_ascii_digit)
+}
+
+macro_rules! impl_from_json_integer {
     ($($t:ty),*) => {
         $(
             impl FromJsonSlice for $t {
                 fn from_json_slice(slice: &[u8]) -> Option<Self> {
+                    if is_rust_only_integer(slice) {
+                        return None;
+                    }
                     std::str::from_utf8(slice).ok()?.parse().ok()
                 }
             }
@@ -116,9 +161,37 @@ macro_rules! impl_from_json_numeric {
     };
 }
 
-impl_from_json_numeric!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+impl_from_json_integer!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+macro_rules! impl_from_json_float {
+    ($($t:ty),*) => {
+        $(
+            impl FromJsonSlice for $t {
+                fn from_json_slice(slice: &[u8]) -> Option<Self> {
+                    if is_rust_only_float(slice) {
+                        return None;
+                    }
+                    let n: Self = std::str::from_utf8(slice).ok()?.parse().ok()?;
+                    n.is_finite().then_some(n)
+                }
+            }
+        )*
+    };
+}
+
+impl_from_json_float!(f32, f64);
 
 /// Trait implemented by types that can be serialized directly into a JSON byte representation.
+///
+/// JSON has no way to write infinity or NaN, so `f32` and `f64` write `null` for
+/// them, as `serde_json` does. Reading that back needs an `Option`.
+///
+/// ```
+/// use jshift::ToJsonBytes;
+///
+/// assert_eq!(1.5f64.to_json_bytes(), b"1.5");
+/// assert_eq!(vec![0.5, f64::NAN].to_json_bytes(), b"[0.5,null]");
+/// ```
 pub trait ToJsonBytes {
     /// Serializes the value into a raw JSON byte vector.
     ///
@@ -274,11 +347,8 @@ fn decode_json_unicode_escape(content: &[u8], u_pos: usize) -> Option<(char, usi
 }
 
 fn parse_u4_hex(content: &[u8], start: usize) -> Option<u16> {
-    if start + 4 > content.len() {
-        return None;
-    }
-    let hex = std::str::from_utf8(&content[start..start + 4]).ok()?;
-    u16::from_str_radix(hex, 16).ok()
+    // Not `from_str_radix`: it takes a plus sign as well as digits.
+    hex4(content.get(start..)?).map(|v| v as u16)
 }
 
 impl ToJsonBytes for String {
@@ -421,17 +491,30 @@ impl ToJsonBytes for isize {
     }
 }
 
-impl ToJsonBytes for f32 {
-    fn to_json_bytes(&self) -> Vec<u8> {
-        self.to_string().into_bytes()
-    }
+macro_rules! impl_to_json_float {
+    ($($t:ty),*) => {
+        $(
+            impl ToJsonBytes for $t {
+                fn to_json_bytes(&self) -> Vec<u8> {
+                    let mut v = Vec::with_capacity(24);
+                    self.write_json_bytes(&mut v);
+                    v
+                }
+
+                fn write_json_bytes(&self, out: &mut Vec<u8>) {
+                    if self.is_finite() {
+                        // Writing to a `Vec` cannot fail.
+                        let _ = write!(out, "{self}");
+                    } else {
+                        out.extend_from_slice(b"null");
+                    }
+                }
+            }
+        )*
+    };
 }
 
-impl ToJsonBytes for f64 {
-    fn to_json_bytes(&self) -> Vec<u8> {
-        self.to_string().into_bytes()
-    }
-}
+impl_to_json_float!(f32, f64);
 
 impl<T: ToJsonBytes> ToJsonBytes for Vec<T> {
     fn to_json_bytes(&self) -> Vec<u8> {
