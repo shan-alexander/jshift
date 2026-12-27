@@ -402,6 +402,7 @@ pub fn upsert_object_key(
 /// - Intermediate segments must be object keys ([`PathSegment::Key`]); array indexes
 ///   are only allowed as the **final** segment (and the parent array must already exist).
 /// - Root document must be an object when creating top-level keys (`{}` is fine).
+/// - A path that cannot be created is an error and leaves `json` unchanged.
 ///
 /// **Warning:** this does not validate the document or the new value, and edits
 /// the first of two members with the same key, so a parser that takes the last
@@ -463,24 +464,7 @@ pub fn upsert_at_path(
                     }
                 }
             },
-            Err(Error::PathNotFound) => {
-                // Only auto-create object parents for a following key.
-                let PathSegment::Key(k) = &path[i] else {
-                    return Err(Error::InvalidPath {
-                        msg: "upsert_at_path cannot create missing array indexes",
-                    });
-                };
-                match next {
-                    PathSegment::Key(_) => {
-                        upsert_object_key(json, &path[..i], k, b"{}")?;
-                    }
-                    PathSegment::Index(_) => {
-                        return Err(Error::InvalidPath {
-                            msg: "upsert_at_path cannot create array parents; only object keys",
-                        });
-                    }
-                }
-            }
+            Err(Error::PathNotFound) => return insert_with_parents(json, path, i, new_value),
             Err(e) => return Err(e),
         }
     }
@@ -509,6 +493,37 @@ pub fn upsert_at_path(
             }
         }
     }
+}
+
+/// Insert `new_value` at `path`, where `path[missing]` is the first segment that
+/// does not exist and is not the last one. The missing objects go in as one edit,
+/// so a path that cannot be created leaves `json` untouched.
+fn insert_with_parents(
+    json: &mut Vec<u8>,
+    path: &[PathSegment],
+    missing: usize,
+    new_value: &[u8],
+) -> Result<(), Error> {
+    let PathSegment::Key(first) = &path[missing] else {
+        return Err(Error::InvalidPath {
+            msg: "upsert_at_path cannot create missing array indexes",
+        });
+    };
+    let below = &path[missing + 1..];
+    let mut value = Vec::new();
+    for segment in below {
+        let PathSegment::Key(key) = segment else {
+            return Err(Error::InvalidPath {
+                msg: "upsert_at_path cannot create array parents; only object keys",
+            });
+        };
+        value.push(b'{');
+        write_json_string(&mut value, key);
+        value.push(b':');
+    }
+    value.extend_from_slice(new_value);
+    value.resize(value.len() + below.len(), b'}');
+    upsert_object_key(json, &path[..missing], first, &value)
 }
 
 fn is_object_empty(json: &[u8], start: usize, end: usize) -> Result<bool, Error> {
