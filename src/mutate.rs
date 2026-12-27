@@ -2,7 +2,7 @@ use crate::convert::{escape_json_key, write_json_string};
 use crate::error::Error;
 use crate::path::PathSegment;
 use crate::scan::{
-    byte_at, find_object_member_offsets, find_value_offsets, scan_backwards_whitespace, skip_value,
+    byte_at, find_members, find_object_member_offsets, find_value_offsets, scan_backwards_whitespace, skip_value,
     skip_whitespace,
 };
 
@@ -16,6 +16,11 @@ use crate::scan::{
 /// well-formed JSON value. Garbage bytes will corrupt the surrounding document. Use
 /// [`mutate_value_checked`] when you want a structural sniff of `new_value`, or
 /// [`crate::ToJsonBytes`] to build values safely.
+///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`mutate_value_strict`](crate::mutate_value_strict) for input you do not trust.
 ///
 /// # Examples
 /// ```
@@ -359,7 +364,7 @@ pub fn upsert_object_key(
     // correctly instead of inserting duplicates.
     let escaped_key = escape_json_key(key);
 
-    match find_object_member_offsets(json, path, escaped_key.as_bytes()) {
+    match find_object_member_offsets(json, path, escaped_key.as_bytes(), key.as_bytes()) {
         Ok((_key_start, val_start, val_end)) => {
             validate_span(json, val_start, val_end)?;
             return splice_range(json, val_start, val_end, new_value);
@@ -397,6 +402,12 @@ pub fn upsert_object_key(
 /// - Intermediate segments must be object keys ([`PathSegment::Key`]); array indexes
 ///   are only allowed as the **final** segment (and the parent array must already exist).
 /// - Root document must be an object when creating top-level keys (`{}` is fine).
+/// - A path that cannot be created is an error and leaves `json` unchanged.
+///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`upsert_at_path_strict`](crate::upsert_at_path_strict) for input you do not trust.
 ///
 /// # Examples
 /// ```
@@ -413,6 +424,10 @@ pub fn upsert_at_path(
 ) -> Result<(), Error> {
     if path.is_empty() {
         return mutate_value(json, path, new_value);
+    }
+    // Otherwise the placeholder would be created as a key.
+    if crate::path::is_malformed(path) {
+        return Err(Error::PathNotFound);
     }
     if new_value.is_empty() {
         return Err(Error::InvalidJsonSyntax {
@@ -449,24 +464,7 @@ pub fn upsert_at_path(
                     }
                 }
             },
-            Err(Error::PathNotFound) => {
-                // Only auto-create object parents for a following key.
-                let PathSegment::Key(k) = &path[i] else {
-                    return Err(Error::InvalidPath {
-                        msg: "upsert_at_path cannot create missing array indexes",
-                    });
-                };
-                match next {
-                    PathSegment::Key(_) => {
-                        upsert_object_key(json, &path[..i], k, b"{}")?;
-                    }
-                    PathSegment::Index(_) => {
-                        return Err(Error::InvalidPath {
-                            msg: "upsert_at_path cannot create array parents; only object keys",
-                        });
-                    }
-                }
-            }
+            Err(Error::PathNotFound) => return insert_with_parents(json, path, i, new_value),
             Err(e) => return Err(e),
         }
     }
@@ -497,6 +495,37 @@ pub fn upsert_at_path(
     }
 }
 
+/// Insert `new_value` at `path`, where `path[missing]` is the first segment that
+/// does not exist and is not the last one. The missing objects go in as one edit,
+/// so a path that cannot be created leaves `json` untouched.
+fn insert_with_parents(
+    json: &mut Vec<u8>,
+    path: &[PathSegment],
+    missing: usize,
+    new_value: &[u8],
+) -> Result<(), Error> {
+    let PathSegment::Key(first) = &path[missing] else {
+        return Err(Error::InvalidPath {
+            msg: "upsert_at_path cannot create missing array indexes",
+        });
+    };
+    let below = &path[missing + 1..];
+    let mut value = Vec::new();
+    for segment in below {
+        let PathSegment::Key(key) = segment else {
+            return Err(Error::InvalidPath {
+                msg: "upsert_at_path cannot create array parents; only object keys",
+            });
+        };
+        value.push(b'{');
+        write_json_string(&mut value, key);
+        value.push(b':');
+    }
+    value.extend_from_slice(new_value);
+    value.resize(value.len() + below.len(), b'}');
+    upsert_object_key(json, &path[..missing], first, &value)
+}
+
 fn is_object_empty(json: &[u8], start: usize, end: usize) -> Result<bool, Error> {
     if start + 1 >= end {
         return Err(Error::InvalidJsonSyntax {
@@ -519,6 +548,11 @@ fn is_object_empty(json: &[u8], start: usize, end: usize) -> Result<bool, Error>
 /// Automatically adjusts commas surrounding the deleted key-value pair, then
 /// trims adjacent whitespace so results stay tidy (e.g. `{}` instead of `{ }`,
 /// no leading space after `{` / before `}`).
+///
+/// **Warning:** this does not validate the document or the new value, and edits
+/// the first of two members with the same key, so a parser that takes the last
+/// (such as `serde_json`) will not see the change. Use
+/// [`delete_key_strict`](crate::delete_key_strict) for input you do not trust.
 ///
 /// # Cost on large buffers
 ///
@@ -547,7 +581,7 @@ pub fn delete_key(json: &mut Vec<u8>, path: &[PathSegment], key: &str) -> Result
     // recorded opening-quote offset is used (avoids reverse-scan escape bugs).
     let escaped_key = escape_json_key(key);
     let (key_start, _val_start, val_end) =
-        find_object_member_offsets(json, path, escaped_key.as_bytes())?;
+        find_object_member_offsets(json, path, escaped_key.as_bytes(), key.as_bytes())?;
 
     // Preceding comma detection
     let mut prev_comma_pos = key_start;
@@ -635,7 +669,7 @@ pub fn delete_index(json: &mut Vec<u8>, path: &[PathSegment], index: usize) -> R
 ///
 /// Leaves braces/brackets and other non-ws tokens untouched. This collapses
 /// leftovers like `{ "k":1}` → `{"k":1}` and `{ }` → `{}` after member removal.
-fn expand_delete_whitespace(json: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
+pub(crate) fn expand_delete_whitespace(json: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
     while start > 0 && matches!(json[start - 1], b' ' | b'\t' | b'\n' | b'\r') {
         start -= 1;
     }
@@ -685,6 +719,141 @@ fn require_container(
     Ok(())
 }
 
+/// Replace several values in one call, moving each byte of the buffer at most
+/// once. All values are located before anything changes, so on error `json` is
+/// untouched.
+///
+/// The result is the same as calling [`mutate_value`] once per edit. When every
+/// path ends in a key of the same object, that object is scanned once instead of
+/// once per edit. Paths must not repeat or contain one another.
+///
+/// Like [`mutate_value`], this does not validate the document or the values.
+/// The buffer is not reallocated if its capacity already fits the result; the
+/// list of spans is a small allocation per call.
+///
+/// ```
+/// use jshift::{mutate_values, parse_path};
+///
+/// let mut doc = br#"{"id":1,"name":"ann","ok":false}"#.to_vec();
+/// let (name, ok) = (parse_path("name"), parse_path("ok"));
+/// mutate_values(&mut doc, &[(&name, br#""bartholomew""#), (&ok, b"true")]).unwrap();
+/// assert_eq!(doc, br#"{"id":1,"name":"bartholomew","ok":true}"#);
+/// ```
+pub fn mutate_values(
+    json: &mut Vec<u8>,
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<(), Error> {
+    if edits.iter().any(|(_, value)| value.is_empty()) {
+        return Err(Error::InvalidJsonSyntax {
+            pos: 0,
+            msg: "Replacement value must not be empty",
+        });
+    }
+    // (start, end, index into `edits`), in document order.
+    let mut spans = locate_all(json, edits)?;
+    spans.sort_unstable();
+    if spans.windows(2).any(|w| w[1].0 < w[0].1) {
+        return Err(Error::InvalidPath {
+            msg: "edit paths repeat or contain one another",
+        });
+    }
+    for &(start, end, _) in &spans {
+        validate_span(json, start, end)?;
+    }
+    splice_many(json, &spans, |edit| edits[edit].1);
+    Ok(())
+}
+
+/// (start, end, index into the edits) per located value.
+type Spans = Vec<(usize, usize, usize)>;
+
+fn locate_all(
+    json: &[u8],
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<Spans, Error> {
+    if let Some(spans) = locate_siblings(json, edits)? {
+        return Ok(spans);
+    }
+    edits
+        .iter()
+        .enumerate()
+        .map(|(i, (path, _))| find_value_offsets(json, path).map(|(s, e)| (s, e, i)))
+        .collect()
+}
+
+/// One pass over the shared parent object, if the edits have one. `None` means
+/// "look each path up on its own", which also reports any error.
+fn locate_siblings(
+    json: &[u8],
+    edits: &[(&[PathSegment], &[u8])],
+) -> Result<Option<Spans>, Error> {
+    let Some((first, _)) = edits.first() else {
+        return Ok(None);
+    };
+    let Some((_, parent)) = first.split_last() else {
+        return Ok(None);
+    };
+    let mut keys = Vec::with_capacity(edits.len());
+    for (path, _) in edits {
+        match path.split_last() {
+            Some((PathSegment::Key(k), rest)) if rest == parent => keys.push(k.as_bytes()),
+            _ => return Ok(None),
+        }
+    }
+    let start = if parent.is_empty() {
+        skip_whitespace(json, 0)
+    } else {
+        find_value_offsets(json, parent)?.0
+    };
+    if json.get(start) != Some(&b'{') {
+        return Ok(None);
+    }
+    Ok(find_members(json, start, &keys))
+}
+
+/// Move the bytes between the edited spans to their final places, then write the
+/// new values. `spans` is sorted and does not overlap; its third field is what
+/// `value_of` is asked for.
+pub(crate) fn splice_many<'v>(
+    json: &mut Vec<u8>,
+    spans: &[(usize, usize, usize)],
+    value_of: impl Fn(usize) -> &'v [u8],
+) {
+    let old_len = json.len();
+    // Each unchanged run after a span: (old start, old end, new start).
+    let mut runs = Vec::with_capacity(spans.len());
+    let (mut removed, mut added) = (0usize, 0usize);
+    for (n, &(start, end, edit)) in spans.iter().enumerate() {
+        removed += end - start;
+        added += value_of(edit).len();
+        let next = spans.get(n + 1).map_or(old_len, |s| s.0);
+        runs.push((end, next, end + added - removed));
+    }
+    let new_len = old_len + added - removed;
+    json.resize(old_len.max(new_len), 0);
+    // Runs moving left go first to last, runs moving right last to first; in that
+    // order no run overwrites one that has yet to move.
+    for &(from, to, dest) in &runs {
+        if dest < from {
+            json.copy_within(from..to, dest);
+        }
+    }
+    for &(from, to, dest) in runs.iter().rev() {
+        if dest > from {
+            json.copy_within(from..to, dest);
+        }
+    }
+    let (mut removed, mut added) = (0usize, 0usize);
+    for &(start, end, edit) in spans {
+        let value = value_of(edit);
+        let at = start + added - removed;
+        json[at..at + value.len()].copy_from_slice(value);
+        removed += end - start;
+        added += value.len();
+    }
+    json.truncate(new_len);
+}
+
 /// Replace `json[start..end]` with `new_value`, growing or shrinking as needed.
 fn splice_range(
     json: &mut Vec<u8>,
@@ -700,14 +869,15 @@ fn splice_range(
         return Ok(());
     }
 
+    // One memmove of the tail. (`rotate_left`/`rotate_right` would also move the
+    // bytes being discarded, which is slow once the length changes a lot.)
     let old_total_len = json.len();
     if new_len > old_len {
-        let delta = new_len - old_len;
-        grow_and_shift_right(json, end, delta)?;
+        json.resize(old_total_len + (new_len - old_len), 0);
+        json.copy_within(end..old_total_len, start + new_len);
     } else {
-        let delta = old_len - new_len;
-        json[start + new_len..].rotate_left(delta);
-        json.truncate(old_total_len - delta);
+        json.copy_within(end.., start + new_len);
+        json.truncate(old_total_len - (old_len - new_len));
     }
     json[start..start + new_len].copy_from_slice(new_value);
     Ok(())
@@ -776,7 +946,8 @@ pub fn rename_key(
     }
     let escaped_new = escape_json_key(new_key);
     // Refuse duplicate destination key.
-    if find_object_member_offsets(json, object_path, escaped_new.as_bytes()).is_ok() {
+    if find_object_member_offsets(json, object_path, escaped_new.as_bytes(), new_key.as_bytes())
+        .is_ok() {
         return Err(Error::InvalidJsonSyntax {
             pos: 0,
             msg: "rename_key: destination key already exists",
@@ -784,7 +955,7 @@ pub fn rename_key(
     }
     let escaped_old = escape_json_key(old_key);
     let (key_start, _val_start, _val_end) =
-        find_object_member_offsets(json, object_path, escaped_old.as_bytes())?;
+        find_object_member_offsets(json, object_path, escaped_old.as_bytes(), old_key.as_bytes())?;
     // key_start is opening quote of the key string.
     let key_content_start = key_start + 1;
     let key_end_quote = crate::scan::find_string_end(json, key_content_start)?;
@@ -802,6 +973,9 @@ pub fn rename_key(
 ///
 /// `path` empty = merge into the document root (must be an object).
 ///
+/// The object is scanned once, every byte moves at most once, and on error
+/// `json` is unchanged. If the patch repeats a key, the last one counts.
+///
 /// # Examples
 /// ```
 /// use jshift::merge_object_shallow;
@@ -815,104 +989,12 @@ pub fn merge_object_shallow(
     path: &[PathSegment],
     patch: &[u8],
 ) -> Result<(), Error> {
-    let (obj_start, _obj_end) = find_value_offsets(json, path)?;
-    if obj_start >= json.len() || json[obj_start] != b'{' {
+    let (obj_start, obj_end) = find_value_offsets(json, path)?;
+    if json.get(obj_start) != Some(&b'{') {
         return Err(Error::TypeMismatch {
             expected: "object",
             found: "primitive/array",
         });
     }
-
-    // Collect patch entries first (patch is immutable; target may reallocate).
-    let entries = collect_object_entries(patch)?;
-    for (key, value) in entries {
-        upsert_object_key(json, path, &key, &value)?;
-    }
-    Ok(())
-}
-
-/// Walk a JSON object buffer into owned (logical key, value bytes) pairs.
-fn collect_object_entries(patch: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    use crate::scan::find_string_end;
-
-    let start = skip_whitespace(patch, 0);
-    if start >= patch.len() || patch[start] != b'{' {
-        return Err(Error::TypeMismatch {
-            expected: "object",
-            found: "primitive/array",
-        });
-    }
-    let end = skip_value(patch, start)?;
-    let mut pos = skip_whitespace(patch, start + 1);
-    let mut entries = Vec::new();
-    if pos < end && patch[pos] == b'}' {
-        return Ok(entries);
-    }
-    loop {
-        pos = skip_whitespace(patch, pos);
-        if pos >= end {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Unexpected EOF in merge patch object",
-            });
-        }
-        if patch[pos] == b'}' {
-            break;
-        }
-        if patch[pos] != b'"' {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected object key in merge patch",
-            });
-        }
-        let key_content_start = pos + 1;
-        let key_end = find_string_end(patch, key_content_start)?;
-        let key_raw = &patch[key_content_start..key_end];
-        let key = if !key_raw.contains(&b'\\') {
-            std::str::from_utf8(key_raw)
-                .map_err(|_| Error::TypeMismatch {
-                    expected: "utf-8 key",
-                    found: "invalid utf-8",
-                })?
-                .to_string()
-        } else {
-            let mut lit = Vec::with_capacity(key_raw.len() + 2);
-            lit.push(b'"');
-            lit.extend_from_slice(key_raw);
-            lit.push(b'"');
-            crate::convert::from_json_string(&lit).ok_or(Error::TypeMismatch {
-                expected: "string key",
-                found: "invalid escape",
-            })?
-        };
-        pos = skip_whitespace(patch, key_end + 1);
-        if pos >= end || patch[pos] != b':' {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected colon in merge patch",
-            });
-        }
-        pos = skip_whitespace(patch, pos + 1);
-        let val_start = pos;
-        let val_end = skip_value(patch, val_start)?;
-        entries.push((key, patch[val_start..val_end].to_vec()));
-        pos = skip_whitespace(patch, val_end);
-        if pos >= end {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Unexpected EOF after merge patch value",
-            });
-        }
-        if patch[pos] == b',' {
-            pos += 1;
-        } else if patch[pos] == b'}' {
-            break;
-        } else {
-            return Err(Error::InvalidJsonSyntax {
-                pos,
-                msg: "Expected comma or '}' in merge patch",
-            });
-        }
-    }
-    Ok(entries)
+    crate::merge_patch::merge_object(json, obj_start, obj_end, patch, false)
 }

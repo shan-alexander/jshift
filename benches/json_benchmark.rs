@@ -10,6 +10,7 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use rayon::prelude::*;
+use serde::Deserialize;
 use sonic_rs::{get as sonic_get, pointer, JsonValueTrait};
 
 /// ~10MB JSON with `target` **after** a large array (original layout).
@@ -63,6 +64,16 @@ fn generate_small_json() -> Vec<u8> {
     s.into_bytes()
 }
 
+/// What a careful serde user writes to read one field: no `Value` tree.
+#[derive(Deserialize)]
+struct Target {
+    target: u64,
+}
+
+fn serde_struct(json: &[u8]) -> u64 {
+    serde_json::from_slice::<Target>(json).unwrap().target
+}
+
 // --- original groups (kept) -------------------------------------------------
 
 fn bench_find(c: &mut Criterion) {
@@ -102,6 +113,10 @@ fn bench_find(c: &mut Criterion) {
             let v = sonic_get(json.as_slice(), &ptr).unwrap();
             assert_eq!(v.as_raw_str(), "123456");
         })
+    });
+
+    group.bench_function("serde_json_struct", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
     });
 
     group.finish();
@@ -255,6 +270,10 @@ fn bench_fair_find_key_first(c: &mut Criterion) {
         })
     });
 
+    group.bench_function("serde_json_struct", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
+    });
+
     group.finish();
 }
 
@@ -315,6 +334,10 @@ fn bench_fair_find_small(c: &mut Criterion) {
                 "1"
             );
         })
+    });
+
+    group.bench_function("serde_json_struct_target", |b| {
+        b.iter(|| assert_eq!(serde_struct(&json), 123456))
     });
 
     group.finish();
@@ -724,6 +747,56 @@ fn bench_indexed_object(c: &mut Criterion) {
     group.finish();
 }
 
+/// RFC 7396 merge patch, by how many of 1000 members the patch names. The copy
+/// of the document is part of the jshift rows; parsing and writing, of serde's.
+fn bench_merge_patch(c: &mut Criterion) {
+    use serde_json::Value;
+
+    fn merge(target: &mut Value, patch: Value) {
+        let Value::Object(patch) = patch else {
+            *target = patch;
+            return;
+        };
+        if !target.is_object() {
+            *target = Value::Object(Default::default());
+        }
+        let target = target.as_object_mut().unwrap();
+        for (key, change) in patch {
+            if change.is_null() {
+                target.remove(&key);
+            } else {
+                merge(target.entry(key).or_insert(Value::Null), change);
+            }
+        }
+    }
+
+    let member = |i: usize| format!(r#""field_{i:05}":{{"id":{i},"name":"item {i}","tags":[1,2]}}"#);
+    let json = format!("{{{}}}", (0..1000).map(member).collect::<Vec<_>>().join(","));
+    let mut group = c.benchmark_group("Merge patch (1000 members)");
+    for named in [1usize, 10, 100] {
+        let patch: Vec<_> = (0..named)
+            .map(|i| format!(r#""field_{:05}":{{"id":7,"tags":null}}"#, i * 1000 / named + 5))
+            .collect();
+        let patch = format!("{{{}}}", patch.join(","));
+        let mut buf = Vec::with_capacity(json.len() * 2);
+        group.bench_function(format!("jshift_{named}_named"), |b| {
+            b.iter(|| {
+                buf.clear();
+                buf.extend_from_slice(json.as_bytes());
+                jshift::merge_patch(&mut buf, patch.as_bytes()).unwrap();
+            })
+        });
+        group.bench_function(format!("serde_json_{named}_named"), |b| {
+            b.iter(|| {
+                let mut value: Value = serde_json::from_str(&json).unwrap();
+                merge(&mut value, serde_json::from_str(&patch).unwrap());
+                serde_json::to_vec(&value).unwrap()
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_find,
@@ -735,5 +808,6 @@ criterion_group!(
     bench_compete_path_engines,
     bench_indexed_array,
     bench_indexed_object,
+    bench_merge_patch,
 );
 criterion_main!(benches);

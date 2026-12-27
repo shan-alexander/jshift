@@ -4,6 +4,10 @@
 //! jshift path finds use **first match** by default (stable, cheap). This module
 //! lets callers **resolve** or **reject** duplicates explicitly — no silent no-ops.
 //!
+//! Two spellings of one key (`"a"` and `"\u0061"`) are the same key here. Note
+//! that [`find_value`](crate::find_value) prefers the byte-for-byte spelling,
+//! which may not be the first occurrence.
+//!
 //! # Efficiency
 //!
 //! Scans borrow **on-wire key content** from the input buffer (`&[u8]` into `json`).
@@ -35,11 +39,22 @@
 //! assert!(check_duplicate_keys(bad, DuplicateKeyPolicy::Error).is_err());
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::error::Error;
+use crate::key_eq::{Decoded, same_key};
 use crate::path::{try_parse_path, PathSegment};
-use crate::scan::{find_string_end, find_value_offsets, skip_value, skip_whitespace};
+use crate::scan::{find_string_end, find_value_offsets, skip_string, skip_value, skip_whitespace};
+
+/// The key as a parser reads it. Allocates only if it is written with escapes.
+fn decoded(wire: &[u8]) -> Cow<'_, [u8]> {
+    if wire.contains(&b'\\') {
+        Cow::Owned(Decoded::new(wire).collect())
+    } else {
+        Cow::Borrowed(wire)
+    }
+}
 
 /// How to treat repeated keys in a JSON object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -82,7 +97,10 @@ impl<'a> ObjectKeyReport<'a> {
     /// keys are only found if `key` equals the raw content between quotes.
     pub fn get(&self, key: &str) -> Option<&ResolvedObjectKey<'a>> {
         let kb = key.as_bytes();
-        self.keys.iter().find(|k| k.key_raw == kb)
+        self.keys
+            .iter()
+            .find(|k| k.key_raw == kb)
+            .or_else(|| self.keys.iter().find(|k| same_key(k.key_raw, kb)))
     }
 
     /// Winning value span for `key`, if present.
@@ -211,7 +229,18 @@ pub fn validate_unique_keys_path(json: &[u8], path: &str) -> Result<(), Error> {
     }
 }
 
-/// Recursively reject duplicate keys in every nested object (unique-only, no reports).
+/// Reject duplicate keys in every object of the document, however deeply nested.
+///
+/// One pass over the document, without recursion. The error names the first
+/// repeated key in document order.
+///
+/// ```
+/// use jshift::{validate_unique_keys_deep, Error};
+///
+/// assert!(validate_unique_keys_deep(br#"[{"a":1},{"a":2}]"#).is_ok());
+/// let err = validate_unique_keys_deep(br#"{"x":{"a":1,"a":2}}"#).unwrap_err();
+/// assert_eq!(err, Error::DuplicateKey { key: "a".into(), first_pos: 6, pos: 12 });
+/// ```
 pub fn validate_unique_keys_deep(json: &[u8]) -> Result<(), Error> {
     let start = skip_whitespace(json, 0);
     if start >= json.len() {
@@ -277,7 +306,7 @@ pub fn object_key_wins<'a>(
         pos = skip_whitespace(json, pos + 1);
         let vs = pos;
         let ve = skip_value(json, vs)?;
-        if this_key == key_raw {
+        if same_key(this_key, key_raw) {
             if let Some((first_kp, _, _)) = first {
                 if policy == DuplicateKeyPolicy::Error {
                     return Err(Error::DuplicateKey {
@@ -334,8 +363,9 @@ fn scan_object_report<'a>(
     end: usize,
     policy: DuplicateKeyPolicy,
 ) -> Result<ObjectKeyReport<'a>, Error> {
+    // First spelling of each key, in document order.
     let mut order: Vec<&'a [u8]> = Vec::new();
-    let mut map: HashMap<&'a [u8], KeyAcc> = HashMap::new();
+    let mut map: HashMap<Cow<'a, [u8]>, KeyAcc> = HashMap::new();
 
     let mut pos = skip_whitespace(json, start + 1);
     while pos < end {
@@ -364,7 +394,7 @@ fn scan_object_report<'a>(
         let vs = pos;
         let ve = skip_value(json, vs)?;
 
-        match map.get_mut(key_raw) {
+        match map.get_mut(&decoded(key_raw)) {
             Some(acc) => {
                 if policy == DuplicateKeyPolicy::Error {
                     return Err(Error::DuplicateKey {
@@ -381,7 +411,7 @@ fn scan_object_report<'a>(
             None => {
                 order.push(key_raw);
                 map.insert(
-                    key_raw,
+                    decoded(key_raw),
                     KeyAcc {
                         first_key_pos: key_pos,
                         first_vs: vs,
@@ -404,7 +434,7 @@ fn scan_object_report<'a>(
     let mut has_duplicates = false;
     let mut keys = Vec::with_capacity(order.len());
     for key_raw in order {
-        let acc = map.remove(key_raw).expect("key in order");
+        let acc = map.remove(&decoded(key_raw)).expect("key in order");
         if acc.occurrences > 1 {
             has_duplicates = true;
         }
@@ -430,7 +460,7 @@ fn scan_object_report<'a>(
 
 /// Unique-only: map key_raw → first opening-quote pos. No report, no value storage.
 fn scan_object_unique_only(json: &[u8], start: usize, end: usize) -> Result<(), Error> {
-    let mut seen: HashMap<&[u8], usize> = HashMap::new();
+    let mut seen: HashMap<Cow<'_, [u8]>, usize> = HashMap::new();
     let mut pos = skip_whitespace(json, start + 1);
     while pos < end {
         pos = skip_whitespace(json, pos);
@@ -458,14 +488,14 @@ fn scan_object_unique_only(json: &[u8], start: usize, end: usize) -> Result<(), 
         let vs = pos;
         let ve = skip_value(json, vs)?;
 
-        if let Some(&first_pos) = seen.get(key_raw) {
+        if let Some(&first_pos) = seen.get(&decoded(key_raw)) {
             return Err(Error::DuplicateKey {
                 key: String::from_utf8_lossy(key_raw).into_owned(),
                 first_pos,
                 pos: key_pos,
             });
         }
-        seen.insert(key_raw, key_pos);
+        seen.insert(decoded(key_raw), key_pos);
 
         pos = skip_whitespace(json, ve);
         if pos < end && json[pos] == b',' {
@@ -475,66 +505,82 @@ fn scan_object_unique_only(json: &[u8], start: usize, end: usize) -> Result<(), 
     Ok(())
 }
 
+/// Check every object in the value at `start` in one pass. Keeps its own list of
+/// open containers, so no document is too deep for it.
 fn scan_value_unique(json: &[u8], start: usize) -> Result<(), Error> {
-    let start = skip_whitespace(json, start);
-    if start >= json.len() {
+    if !matches!(json.get(start), Some(b'{' | b'[')) {
         return Ok(());
     }
-    match json[start] {
-        b'{' => {
-            let end = skip_value(json, start)?;
-            scan_object_unique_only(json, start, end)?;
-            let mut pos = skip_whitespace(json, start + 1);
-            while pos < end {
-                pos = skip_whitespace(json, pos);
-                if pos >= end || json[pos] == b'}' {
-                    break;
-                }
+    let end = skip_value(json, start)?;
+    // For each open container, the keys seen so far: `None` for an array.
+    let mut open: Vec<Option<HashMap<Cow<'_, [u8]>, usize>>> = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        // A value, a member or the end of a container starts here.
+        match open.last_mut() {
+            Some(Some(_)) if json[pos] == b'}' => {
+                open.pop();
+                pos = after_value(json, pos + 1);
+                continue;
+            }
+            Some(None) if json[pos] == b']' => {
+                open.pop();
+                pos = after_value(json, pos + 1);
+                continue;
+            }
+            Some(Some(seen)) => {
                 if json[pos] != b'"' {
                     return Err(Error::InvalidJsonSyntax {
                         pos,
                         msg: "Expected object key string",
                     });
                 }
-                let ks = pos + 1;
-                let ke = find_string_end(json, ks)?;
-                pos = skip_whitespace(json, ke + 1);
-                if pos >= end || json[pos] != b':' {
+                let key_end = skip_string(json, pos)? - 1;
+                let key = &json[pos + 1..key_end];
+                if let Some(first_pos) = seen.insert(decoded(key), pos) {
+                    return Err(Error::DuplicateKey {
+                        key: String::from_utf8_lossy(key).into_owned(),
+                        first_pos,
+                        pos,
+                    });
+                }
+                pos = skip_whitespace(json, key_end + 1);
+                if json.get(pos) != Some(&b':') {
                     return Err(Error::InvalidJsonSyntax {
                         pos,
                         msg: "Expected colon after object key",
                     });
                 }
                 pos = skip_whitespace(json, pos + 1);
-                let vs = pos;
-                let ve = skip_value(json, vs)?;
-                scan_value_unique(json, vs)?;
-                pos = skip_whitespace(json, ve);
-                if pos < end && json[pos] == b',' {
-                    pos += 1;
-                }
             }
-            Ok(())
+            Some(None) | None => {}
         }
-        b'[' => {
-            let end = skip_value(json, start)?;
-            let mut pos = skip_whitespace(json, start + 1);
-            while pos < end {
-                pos = skip_whitespace(json, pos);
-                if pos >= end || json[pos] == b']' {
-                    break;
-                }
-                let ve = skip_value(json, pos)?;
-                scan_value_unique(json, pos)?;
-                pos = skip_whitespace(json, ve);
-                if pos < end && json[pos] == b',' {
-                    pos += 1;
-                }
+        match json.get(pos) {
+            Some(b'{') => open.push(Some(HashMap::new())),
+            Some(b'[') => open.push(None),
+            _ => {
+                pos = after_value(json, skip_value(json, pos)?);
+                continue;
             }
-            Ok(())
         }
-        _ => Ok(()),
+        pos = skip_whitespace(json, pos + 1);
     }
+    if !open.is_empty() {
+        return Err(Error::InvalidJsonSyntax {
+            pos: end,
+            msg: "Mismatched container delimiters",
+        });
+    }
+    Ok(())
+}
+
+/// Skip whitespace and the comma after a value, if there is one.
+fn after_value(json: &[u8], pos: usize) -> usize {
+    let pos = skip_whitespace(json, pos);
+    if json.get(pos) == Some(&b',') {
+        return skip_whitespace(json, pos + 1);
+    }
+    pos
 }
 
 #[cfg(test)]

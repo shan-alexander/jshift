@@ -70,6 +70,10 @@
 //! * **When to use what:** [`api_guide`] — ingest vs `JsonView` vs project vs raw land.
 //! * **Batch mutate:** [`MutateOp`] / [`BatchPlan`] / [`apply_ops`]; [`rename_key`],
 //!   [`merge_object_shallow`].
+//! * **Strict mode (opt-in):** [`validate_document`], [`find_value_strict`],
+//!   [`mutate_value_strict`], [`upsert_at_path_strict`], [`delete_key_strict`].
+//!   **The default path functions do not validate, and act on the first of two
+//!   duplicate keys.**
 //! * **Validate:** [`require_paths`], [`deny_unknown_keys`], [`validate_closed`] /
 //!   [`validate_open`] (no DOM).
 //! * **Shared buffers:** [`SharedDocument`] (`Arc<[u8]>`) for read-heavy fan-out.
@@ -289,6 +293,7 @@ mod error;
 mod flatten;
 mod index;
 mod jsonl;
+mod key_eq;
 mod limits;
 mod map_view;
 mod merge_patch;
@@ -299,6 +304,8 @@ mod path;
 mod project;
 mod raw;
 mod scan;
+mod skip_blocks;
+mod strict;
 mod typed_doc;
 mod validate;
 mod view;
@@ -312,6 +319,10 @@ mod axum_ext;
 #[cfg(feature = "serde")]
 pub mod serde_bridge_guide;
 
+pub use strict::{
+    delete_key_strict, find_value_strict, mutate_value_strict, upsert_at_path_strict,
+    validate_document,
+};
 pub use batch::{apply_ops, set_at, upsert_at, BatchPlan, MutateOp};
 pub use build::{
     array_from_iter, build_array, build_object, object_from_iter, ArrayBuilder, JsonWriter,
@@ -384,7 +395,7 @@ pub use multi_json::{
 };
 pub use mutate::{
     append_to_array, array_len, delete_index, delete_key, insert_array_element, merge_object_shallow,
-    mutate_value, mutate_value_checked, prepend_to_array, rename_key, upsert_at_path,
+    mutate_value, mutate_value_checked, mutate_values, prepend_to_array, rename_key, upsert_at_path,
     upsert_object_key,
 };
 pub use path::{parse_path, try_parse_path, OwnedPathSegment, Path, PathSegment};
@@ -767,18 +778,12 @@ mod tests {
             parse_path("..a..b."),
             vec![PathSegment::Key("a"), PathSegment::Key("b")]
         );
-        // Unclosed bracket stops parsing (does not emit a fake key of the rest).
-        assert_eq!(parse_path("a[1"), vec![PathSegment::Key("a")]);
-        // Non-numeric index is skipped.
-        assert_eq!(
-            parse_path("a[foo].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
-        );
-        // Empty brackets skipped.
-        assert_eq!(
-            parse_path("a[].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
-        );
+        // A malformed segment spoils the whole path instead of being dropped,
+        // which would have aimed the path at the parent.
+        for bad in ["a[1", "a[foo].b", "a[].b"] {
+            assert_eq!(parse_path(bad), parse_path("["), "{bad}");
+            assert_eq!(parse_path(bad).len(), 1, "{bad}");
+        }
     }
 
     #[test]
@@ -958,10 +963,10 @@ mod tests {
             try_parse_path("a[1a]"),
             Err(Error::InvalidPath { .. })
         ));
-        // Lenient parse_path still drops bad index without error.
+        // parse_path does not error, but the result matches nothing.
         assert_eq!(
-            parse_path("a[x].b"),
-            vec![PathSegment::Key("a"), PathSegment::Key("b")]
+            find_value(br#"{"a":{"b":1}}"#, &parse_path("a[x].b")),
+            Err(Error::PathNotFound)
         );
         assert_eq!(
             try_parse_path("a[0].b").unwrap(),

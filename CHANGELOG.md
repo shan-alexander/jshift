@@ -8,14 +8,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- JMESPath compares values by what they mean, not by how they are written.
+  `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
+  `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
+  `1.0` as the same number (also inside arrays and objects), and integers above
+  2^53 as different when their digits differ. A filter such as `[?name == 'café']`
+  used to skip rows that spelled the name with escapes.
+- JMESPath `contains(text, '')` is `true`; it used to panic. Comparing two deeply
+  nested values no longer overflows the stack, which aborted the whole process.
+- JMESPath `reverse` returned `""` for text outside ASCII and scrambled escapes.
+  `length`, `join`, `max`, `min`, `starts_with`, `ends_with` and `contains` took
+  escaped emoji (`"\ud83d\ude00"`) for twelve characters, and `to_number` gave
+  `null` for digits written as escapes.
+- A deeply nested document no longer overflows the stack, which aborted the whole
+  process, in `check_depth`, `check_document` and `measure_depth` (with a high or no
+  limit) or in `validate_unique_keys_deep`. None of them recurse any more, and
+  `validate_unique_keys_deep` reads the document once instead of once per level.
+  If several keys repeat, it now names the first in document order, and it refuses
+  some documents with mismatched brackets that it used to accept.
+- `merge_patch` and `merge_patch_at` refuse a patch whose objects nest more than 128
+  levels deep with `LimitExceeded` instead of overflowing the stack.
+- Infinite and NaN `f32`/`f64` values are written as `null`, as in `serde_json`.
+  They used to be written as `inf` and `NaN`, which made the document invalid.
+  JMESPath results that overflow (`sum`, `avg`, `abs`, ...) are `null` too.
+- Reading a number accepts only JSON numbers. `+5`, `007`, `.5`, `5.`, `inf` and
+  `NaN` used to be read, and `1e400` became infinity; they are now refused, and
+  JMESPath `to_number` gives `null` for such text instead of copying it out.
+- `from_json_string` and `String` reads refuse `"\u+041"`, which was read as `"A"`.
+- `merge_patch`, `merge_patch_at` and `merge_object_shallow` leave the document
+  unchanged when they return an error. A patch that was broken part way through
+  (or a broken document) used to be applied up to that point: `[1,2]` became `{}`.
+- `merge_patch` no longer erases a document that starts with whitespace. It took
+  the first byte for the root value, saw no `{`, and replaced everything with
+  `{}` before merging.
+- Edits on the root value (`append_to_array`, `upsert_object_key`,
+  `merge_object_shallow`, `rename_key`, `array_len`, `IndexedDocument::index_array`
+  and others with an empty path) work when there is whitespace around the
+  document, such as the newline at the end of a file. They used to fail with
+  `TypeMismatch` or `InvalidJsonSyntax`. An empty path now means the root value
+  alone, so `find_value` returns it trimmed and `mutate_value` keeps the
+  whitespace around it.
+- `upsert_at_path` with a path it cannot create (`"a.b[0]"` when `a` is missing)
+  no longer leaves half-made parents behind; the document stays as it was.
+- A malformed path (`"a[x]"`, `"a[-1]"`, `"a[0"`, `"["`) no longer acts on the
+  parent: `parse_path` dropped the bad segment, so `mutate_value` replaced all
+  of `a`, or with `"["` the whole document. Such paths now match nothing
+  (`PathNotFound`).
+- `IndexedDocument` object indexes (`ObjectKeyIndex`) and `IndexedMapView` took
+  the last of two duplicate keys, while `find_value` and `MapView` take the
+  first. They now all take the first.
+- `ObjectKeyIndex::get`, `check_duplicate_keys*`, `validate_unique_keys*`,
+  `object_key_wins`, `deny_unknown_keys*` and `validate_closed` treat `"\u0061"`
+  and `"a"` as the same key. Duplicate checks now report such pairs, and closed
+  validation accepts an allowed key written with escapes instead of failing with
+  `Decode`. Projection still compares keys byte for byte.
 - The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
   projection code are now nested `if`s.
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with
   and without default features (broken intra-doc links; examples that need
   `derive` now declare it).
 
+### Performance
+- JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:
+  54 ms to 2.3 ms), and `sort` reads each value once (20,000 numbers: 27 ms to 5 ms).
+- `merge_patch` and `merge_object_shallow` scan each object once and move each byte
+  at most once, instead of once per key. Naming 100 of 1000 members is about 100
+  times faster; a one-key patch is up to four times faster.
+- Skipping long objects, arrays and strings is about three times faster (64-byte
+  blocks, safe Rust), which speeds up finding or editing anything that comes
+  after them. Short containers are scanned as before.
+- Replacing a value with a much longer or shorter one moves the tail once
+  instead of rotating it.
+
+### Changed
+- A merge patch that repeats a key uses only the last value. Two objects under
+  the same key used to be merged one after the other.
+
 ### Added
+- `mutate_values`: several edits in one call. Edits to keys of one object are
+  found in a single scan, and every byte moves at most once.
+- `cargo bench --bench grid`: when jshift is and is not the fastest choice.
 - `ObjectBuilder::is_empty` and `ArrayBuilder::is_empty`.
+- Opt-in strict mode: `validate_document` (full RFC 8259, depth and size
+  limits), `find_value_strict`, `mutate_value_strict`, `upsert_at_path_strict`
+  and `delete_key_strict`, which refuse invalid documents, invalid replacement
+  values and duplicate keys on the path, leaving the buffer unchanged on error.
+- A key written with escapes (`"\u0061"`) is now found by its plain spelling
+  (`a`) by the path functions (find, mutate, delete, upsert, rename, merge),
+  `MapView` and `IndexedDocument` path lookups, so upsert no longer adds a
+  duplicate next to it. A byte-for-byte match still wins. Not covered:
+  projection (`project*`, JMESPath), `ObjectIndex::get`,
+  `check_duplicate_keys*`, `validate_closed`.
+- Docs: the default path functions now say that they do not validate and that
+  they use the first of two duplicate keys.
 
 ## [0.7.0] - 2026-07-22
 

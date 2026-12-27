@@ -16,6 +16,7 @@
 //! ```
 
 use crate::error::Error;
+use crate::key_eq::{Decoded, key_is};
 use crate::path::{try_parse_path, PathSegment};
 use crate::scan::{find_value, find_value_offsets};
 use crate::typed_doc::{ObjectEntries, Presence, TypedDocRef};
@@ -62,7 +63,7 @@ pub fn require_paths_non_null(json: &[u8], paths: &[&str]) -> Result<(), Error> 
 }
 
 /// Closed-object check: every key on the object at `object_path` must be in
-/// `allowed` (logical unescaped keys for unescaped on-wire keys).
+/// `allowed`. Keys are compared as decoded, so `"\u0061"` is allowed by `"a"`.
 ///
 /// `object_path` empty = document root. Unknown key → [`Error::UnknownField`].
 pub fn deny_unknown_keys(
@@ -94,13 +95,9 @@ pub fn deny_unknown_keys(
     let span = &json[start..end];
     for ent in ObjectEntries::open(span)? {
         let ent = ent?;
-        let key = ent.key_str().map_err(|_| Error::Decode {
-            path: String::new(),
-            expected: "unescaped object key",
-            found: "escaped key",
-            pos: Some(start),
-        })?;
-        if !allowed.contains(&key) {
+        if !allowed.iter().any(|a| key_is(ent.key_raw, a.as_bytes())) {
+            let name: Vec<u8> = Decoded::new(ent.key_raw).collect();
+            let key = String::from_utf8_lossy(&name);
             return Err(Error::UnknownField {
                 path: if object_path.is_empty() {
                     key.to_string()
