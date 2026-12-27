@@ -47,6 +47,13 @@ For input you do not trust, use `find_value_strict`, `mutate_value_strict`,
 the whole document on every call, so they cost far more than the default
 functions on large inputs.
 
+### Escaped keys
+
+Paths match key bytes as written in the document. A key written with escapes
+(`"\u0061"`) is also found by its plain spelling (`a`) when no key matches byte
+for byte; this applies to find, mutate, delete, upsert, rename and indexed
+lookups, not yet to projection.
+
 ### TypedDoc (typed without Value)
 
 Bring the [`JsonDoc`](https://docs.rs/jshift/latest/jshift/trait.JsonDoc.html) trait into scope for path `get` / `each_*` methods (implemented for `TypedDoc`, `TypedDocRef`, `SharedDocument`, and `Vec<u8>`).

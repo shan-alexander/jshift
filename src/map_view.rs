@@ -105,9 +105,9 @@ impl<'a, T: FromJsonSlice> MapView<'a, T> {
     pub fn get_raw(&self, key: &str) -> Result<&'a [u8], Error> {
         let (_k, vs, ve) = if key_needs_escape(key) {
             let escaped = crate::convert::escape_json_key(key);
-            find_object_member_offsets(self.bytes, &[], escaped.as_bytes())?
+            find_object_member_offsets(self.bytes, &[], escaped.as_bytes(), key.as_bytes())?
         } else {
-            find_object_member_offsets(self.bytes, &[], key.as_bytes())?
+            find_object_member_offsets(self.bytes, &[], key.as_bytes(), key.as_bytes())?
         };
         Ok(&self.bytes[vs..ve])
     }

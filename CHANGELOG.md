@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limits), `find_value_strict`, `mutate_value_strict`, `upsert_at_path_strict`
   and `delete_key_strict`, which refuse invalid documents, invalid replacement
   values and duplicate keys on the path, leaving the buffer unchanged on error.
+- A key written with escapes (`"\u0061"`) is now found by its plain spelling
+  (`a`) by the path functions (find, mutate, delete, upsert, rename, merge),
+  `MapView` and `IndexedDocument` path lookups, so upsert no longer adds a
+  duplicate next to it. A byte-for-byte match still wins. Not covered:
+  projection (`project*`, JMESPath), `ObjectIndex::get`,
+  `check_duplicate_keys*`, `validate_closed`.
 - Docs: the default path functions now say that they do not validate and that
   they use the first of two duplicate keys.
 

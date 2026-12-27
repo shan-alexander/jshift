@@ -90,6 +90,14 @@ impl Iterator for Decoded<'_> {
     }
 }
 
+/// Whether an on-wire key that did **not** match `literal` byte for byte names it
+/// once its escapes are decoded. Cheap to reject: every escape is longer than
+/// what it stands for.
+#[inline]
+pub(crate) fn escaped_key_is(wire: &[u8], literal: &[u8]) -> bool {
+    wire.len() > literal.len() && memchr::memchr(b'\\', wire).is_some() && key_is(wire, literal)
+}
+
 /// Whether two on-wire key spellings name the same key.
 pub(crate) fn same_key(a: &[u8], b: &[u8]) -> bool {
     a == b || Decoded::new(a).eq(Decoded::new(b))
