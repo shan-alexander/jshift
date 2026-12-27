@@ -20,7 +20,9 @@
 use crate::convert::escape_json_key;
 use crate::error::Error;
 use crate::index::IndexedDocument;
-use crate::key_eq::hex4;
+use crate::project::compare::{
+    group_key, json_equal, parse_f64, string_content as json_string_content, text, SortKey,
+};
 use crate::project::plan::{MissingPolicy, ProjectPlan, ProjectStyle};
 use crate::project::select::{
     resolve_index, resolve_slice, ArraySelect, CmpOp, HashField, ObjectSelect, SelectExpr,
@@ -1090,125 +1092,19 @@ pub(crate) fn is_truthy(v: &[u8]) -> bool {
 fn cmp_values(left: &[u8], right: &[u8], op: CmpOp) -> Option<bool> {
     let l = trim_json(left);
     let r = trim_json(right);
-
-    // Structural equality for objects/arrays (filters like `key == \`{"a":1}\``).
-    if matches!(op, CmpOp::Eq | CmpOp::Ne)
-        && (l.starts_with(b"{") || l.starts_with(b"[") || r.starts_with(b"{") || r.starts_with(b"["))
-    {
-        let eq = json_struct_equal(l, r);
-        return Some(match op {
-            CmpOp::Eq => eq,
-            CmpOp::Ne => !eq,
-            _ => unreachable!(),
-        });
-    }
-
-    // null equality / inequality only; order with null → null
-    if l == b"null" || r == b"null" {
-        return match op {
-            CmpOp::Eq => Some(l == r),
-            CmpOp::Ne => Some(l != r),
-            _ => None,
-        };
-    }
-    // boolean — only eq/ne with booleans
-    if (l == b"true" || l == b"false") && (r == b"true" || r == b"false") {
-        let lb = l == b"true";
-        let rb = r == b"true";
-        return match op {
-            CmpOp::Eq => Some(lb == rb),
-            CmpOp::Ne => Some(lb != rb),
-            _ => None,
-        };
-    }
-    // numbers
-    if let (Ok(ln), Ok(rn)) = (parse_f64(l), parse_f64(r)) {
-        return Some(match op {
-            CmpOp::Eq => ln == rn,
-            CmpOp::Ne => ln != rn,
-            CmpOp::Lt => ln < rn,
-            CmpOp::Le => ln <= rn,
-            CmpOp::Gt => ln > rn,
-            CmpOp::Ge => ln >= rn,
-        });
-    }
-    // strings (JSON quoted)
-    if let (Some(ls), Some(rs)) = (json_string_content(l), json_string_content(r)) {
-        return Some(match op {
-            CmpOp::Eq => ls == rs,
-            CmpOp::Ne => ls != rs,
-            CmpOp::Lt => ls < rs,
-            CmpOp::Le => ls <= rs,
-            CmpOp::Gt => ls > rs,
-            CmpOp::Ge => ls >= rs,
-        });
-    }
-    // JMESPath: equality/inequality across different types is false/true (not null).
-    // Order comparisons across types → null.
+    // Any two values can be equal or not; only numbers and strings have an order.
     match op {
-        CmpOp::Eq => Some(false),
-        CmpOp::Ne => Some(true),
-        _ => None,
+        CmpOp::Eq => return Some(json_equal(l, r)),
+        CmpOp::Ne => return Some(!json_equal(l, r)),
+        _ => {}
     }
-}
-
-/// Deep structural equality for JSON objects/arrays (order-sensitive for arrays;
-/// objects compared by key multiset of wire form).
-fn json_struct_equal(a: &[u8], b: &[u8]) -> bool {
-    let a = trim_json(a);
-    let b = trim_json(b);
-    if a == b {
-        return true;
-    }
-    if a.first() != b.first() {
-        return false;
-    }
-    match a.first() {
-        Some(b'[') => {
-            let ea = match collect_array_elems(a, 0, a.len()) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            let eb = match collect_array_elems(b, 0, b.len()) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            if ea.len() != eb.len() {
-                return false;
-            }
-            ea.iter().zip(eb.iter()).all(|(&(sa, ea_), &(sb, eb_))| {
-                json_struct_equal(&a[sa..ea_], &b[sb..eb_])
-            })
-        }
-        Some(b'{') => {
-            let (_, ma, _) = match collect_object_members(a, 0, a.len()) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            let (_, mb, _) = match collect_object_members(b, 0, b.len()) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            if ma.len() != mb.len() {
-                return false;
-            }
-            // Compare as sets of (key, value)
-            for ma_ in &ma {
-                let found = mb.iter().any(|mb_| {
-                    ma_.key_on_wire == mb_.key_on_wire
-                        && json_struct_equal(
-                            &a[ma_.val_start..ma_.val_end],
-                            &b[mb_.val_start..mb_.val_end],
-                        )
-                });
-                if !found {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => a == b,
-    }
+    let order = SortKey::new(l)?.compare(&SortKey::new(r)?)?;
+    Some(match op {
+        CmpOp::Lt => order.is_lt(),
+        CmpOp::Le => order.is_le(),
+        CmpOp::Gt => order.is_gt(),
+        _ => order.is_ge(),
+    })
 }
 
 fn trim_json(v: &[u8]) -> &[u8] {
@@ -1219,23 +1115,6 @@ fn trim_json(v: &[u8]) -> &[u8] {
         end -= 1;
     }
     &v[s..end]
-}
-
-/// Read a JSON number. One too large for `f64` compares as infinity.
-fn parse_f64(v: &[u8]) -> Result<f64, ()> {
-    if !is_number(v) {
-        return Err(());
-    }
-    let s = std::str::from_utf8(v).map_err(|_| ())?;
-    s.parse().map_err(|_| ())
-}
-
-fn json_string_content(v: &[u8]) -> Option<&[u8]> {
-    if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' {
-        Some(&v[1..v.len() - 1])
-    } else {
-        None
-    }
 }
 
 struct Member<'a> {
@@ -2342,9 +2221,9 @@ fn emit_call(
             let v = eval_buf(json, start, end, &args[0], ctx)?;
             let t = trim_json(&v);
             if let Some(s) = json_string_content(t) {
-                // Unescape for parse (simple path: raw content without escapes common in suite).
-                if is_number(s) {
-                    out.emit_bytes(s)?;
+                let s = text(s);
+                if is_number(&s) {
+                    out.emit_bytes(&s)?;
                     return Ok(());
                 }
             } else if is_number(t) {
@@ -2366,13 +2245,10 @@ fn emit_call(
             let bs = json_string_content(bt).ok_or(Error::Jmespath {
                 msg: "starts_with/ends_with require string prefix/suffix",
             })?;
-            // Compare unescaped logical content when possible
-            let as_u = unescape_string_content(as_).unwrap_or_else(|| as_.to_vec());
-            let bs_u = unescape_string_content(bs).unwrap_or_else(|| bs.to_vec());
             let ok = if name == "starts_with" {
-                as_u.starts_with(&bs_u)
+                text(as_).starts_with(&text(bs))
             } else {
-                as_u.ends_with(&bs_u)
+                text(as_).ends_with(&text(bs))
             };
             out.emit_bytes(if ok { b"true" } else { b"false" })?;
             Ok(())
@@ -2389,9 +2265,7 @@ fn emit_call(
                 let bs = json_string_content(bt).ok_or(Error::Jmespath {
                     msg: "contains on string requires string search",
                 })?;
-                let as_u = unescape_string_content(as_).unwrap_or_else(|| as_.to_vec());
-                let bs_u = unescape_string_content(bs).unwrap_or_else(|| bs.to_vec());
-                as_u.windows(bs_u.len()).any(|w| w == bs_u.as_slice())
+                memchr::memmem::find(&text(as_), &text(bs)).is_some()
             } else {
                 return Err(Error::Jmespath {
                     msg: "contains requires string or array subject",
@@ -2443,7 +2317,7 @@ fn emit_call(
         "abs" | "ceil" | "floor" => {
             require_arity(&name, args, 1)?;
             let v = eval_buf(json, start, end, &args[0], ctx)?;
-            let n = parse_f64(trim_json(&v)).map_err(|_| Error::Jmespath {
+            let n = parse_f64(trim_json(&v)).ok_or(Error::Jmespath {
                 msg: "abs/ceil/floor require a number",
             })?;
             let r = match name.as_str() {
@@ -2538,7 +2412,7 @@ fn emit_call(
                 });
             }
             let elems = collect_array_elems(arr, 0, arr.len())?;
-            let mut keyed: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(elems.len());
+            let mut keys: Vec<Vec<u8>> = Vec::with_capacity(elems.len());
             for &(s, e) in &elems {
                 let key = eval_buf(arr, s, e, &key_expr, ctx)?;
                 let key = trim_json(&key).to_vec();
@@ -2548,23 +2422,17 @@ fn emit_call(
                         msg: "sort_by key evaluated to null",
                     });
                 }
-                keyed.push((key, s, e));
+                keys.push(key);
             }
-            for i in 0..keyed.len() {
-                for j in i + 1..keyed.len() {
-                    let _ = cmp_sort_keys_strict(&keyed[i].0, &keyed[j].0)?;
-                }
-            }
-            keyed.sort_by(|a, b| cmp_sort_keys(&a.0, &b.0));
-            out.emit_byte(b'[')?;
-            for (i, (_, s, e)) in keyed.iter().enumerate() {
-                if i > 0 {
-                    out.emit_byte(b',')?;
-                }
-                out.emit_bytes(&arr[*s..*e])?;
-            }
-            out.emit_byte(b']')?;
-            Ok(())
+            // One element is sorted whatever its key is.
+            let order = if keys.len() < 2 {
+                (0..keys.len()).collect()
+            } else {
+                sorted_order(keys.iter().map(|k| SortKey::new(k))).ok_or(Error::Jmespath {
+                    msg: INCOMPARABLE_KEYS,
+                })?
+            };
+            emit_in_order(arr, &elems, &order, out)
         }
         // group_by(array, &expr) → array of groups (arrays of original elements)
         "group_by" => {
@@ -2593,7 +2461,7 @@ fn emit_call(
                 std::collections::HashMap::new();
             for &(s, e) in &elems {
                 let key = eval_buf(arr, s, e, &key_expr, ctx).unwrap_or_else(|_| b"null".to_vec());
-                let key = trim_json(&key).to_vec();
+                let key = group_key(trim_json(&key));
                 if !groups.contains_key(&key) {
                     order.push(key.clone());
                     groups.insert(key.clone(), Vec::new());
@@ -2688,27 +2556,59 @@ fn emit_call(
     }
 }
 
-fn cmp_sort_keys(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    cmp_sort_keys_strict(a, b).unwrap_or(std::cmp::Ordering::Equal)
-}
+const INCOMPARABLE_KEYS: &str = "incomparable types in sort_by/max_by/min_by key";
 
 /// Comparable JMESPath keys: both numbers or both strings; else error.
 fn cmp_sort_keys_strict(a: &[u8], b: &[u8]) -> Result<std::cmp::Ordering, Error> {
-    if let (Ok(na), Ok(nb)) = (parse_f64(a), parse_f64(b)) {
-        return Ok(na
-            .partial_cmp(&nb)
-            .unwrap_or(std::cmp::Ordering::Equal));
-    }
-    if let (Some(sa), Some(sb)) = (json_string_content(a), json_string_content(b)) {
-        return Ok(sa.cmp(sb));
-    }
-    // nulls sort equal only to null
-    if a == b"null" && b == b"null" {
-        return Ok(std::cmp::Ordering::Equal);
-    }
-    Err(Error::Jmespath {
-        msg: "incomparable types in sort_by/max_by/min_by key",
+    let order = match (SortKey::new(a), SortKey::new(b)) {
+        (Some(a), Some(b)) => a.compare(&b),
+        _ => None,
+    };
+    order.ok_or(Error::Jmespath {
+        msg: INCOMPARABLE_KEYS,
     })
+}
+
+/// The positions of `keys` in ascending order; equal keys keep their order.
+/// `None` unless the keys are all numbers or all strings.
+fn sorted_order<'a>(keys: impl Iterator<Item = Option<SortKey<'a>>>) -> Option<Vec<usize>> {
+    let keys: Vec<SortKey<'a>> = keys.collect::<Option<_>>()?;
+    for key in &keys {
+        key.compare(&keys[0])?;
+    }
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by(|&a, &b| {
+        keys[a]
+            .compare(&keys[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Some(order)
+}
+
+/// Write the elements of `arr` at these positions as an array.
+fn emit_in_order(
+    arr: &[u8],
+    elems: &[(usize, usize)],
+    order: &[usize],
+    out: &mut impl EmitOut,
+) -> Result<(), Error> {
+    out.emit_byte(b'[')?;
+    for (i, &at) in order.iter().enumerate() {
+        if i > 0 {
+            out.emit_byte(b',')?;
+        }
+        let (s, e) = elems[at];
+        out.emit_bytes(&arr[s..e])?;
+    }
+    out.emit_byte(b']')
+}
+
+/// Write decoded text as a JSON string.
+fn write_text(out: &mut impl EmitOut, text: &[u8]) -> Result<(), Error> {
+    let text = std::str::from_utf8(text).map_err(|_| Error::Jmespath {
+        msg: "string is not valid UTF-8",
+    })?;
+    write_json_string_out(out, text)
 }
 
 fn write_json_string_out(out: &mut impl EmitOut, s: &str) -> Result<(), Error> {
@@ -2745,8 +2645,8 @@ fn length_of(v: &[u8]) -> Result<usize, Error> {
         let raw = json_string_content(t).ok_or(Error::Jmespath {
             msg: "length: invalid string",
         })?;
-        let unesc = unescape_string_content(raw).unwrap_or_else(|| raw.to_vec());
-        let s = std::str::from_utf8(&unesc).map_err(|_| Error::Jmespath {
+        let decoded = text(raw);
+        let s = std::str::from_utf8(&decoded).map_err(|_| Error::Jmespath {
             msg: "length: invalid utf-8 string",
         })?;
         // JMESPath counts Unicode code points (chars), not UTF-8 bytes.
@@ -2761,40 +2661,6 @@ fn length_of(v: &[u8]) -> Result<usize, Error> {
     Err(Error::Jmespath {
         msg: "length requires string, array, or object",
     })
-}
-
-/// Best-effort unescape of JSON string content (handles common escapes).
-fn unescape_string_content(content: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(content.len());
-    let mut i = 0;
-    while i < content.len() {
-        if content[i] != b'\\' {
-            out.push(content[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if i >= content.len() {
-            return None;
-        }
-        match content[i] {
-            b'"' | b'\\' | b'/' => out.push(content[i]),
-            b'n' => out.push(b'\n'),
-            b't' => out.push(b'\t'),
-            b'r' => out.push(b'\r'),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b'u' if i + 4 < content.len() => {
-                let ch = char::from_u32(hex4(&content[i + 1..])?)?;
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                i += 4;
-            }
-            _ => out.push(content[i]),
-        }
-        i += 1;
-    }
-    Some(out)
 }
 
 fn keys_of(v: &[u8], out: &mut impl EmitOut) -> Result<(), Error> {
@@ -2852,16 +2718,18 @@ fn array_contains(arr: &[u8], item: &[u8]) -> Result<bool, Error> {
     let elems = collect_array_elems(arr, 0, arr.len())?;
     Ok(elems
         .iter()
-        .any(|&(s, e)| trim_json(&arr[s..e]) == item))
+        .any(|&(s, e)| json_equal(trim_json(&arr[s..e]), item)))
 }
 
 fn reverse_array_or_string(v: &[u8], out: &mut impl EmitOut) -> Result<(), Error> {
     let t = trim_json(v);
     if t.starts_with(b"\"") {
         let s = json_string_content(t).unwrap_or(b"");
-        let rev: Vec<u8> = s.iter().rev().copied().collect();
-        write_json_string_out(out, std::str::from_utf8(&rev).unwrap_or(""))?;
-        return Ok(());
+        let decoded = text(s);
+        let s = std::str::from_utf8(&decoded).map_err(|_| Error::Jmespath {
+            msg: "reverse: invalid utf-8 string",
+        })?;
+        return write_json_string_out(out, &s.chars().rev().collect::<String>());
     }
     let elems = collect_array_elems(t, 0, t.len())?;
     out.emit_byte(b'[')?;
@@ -2884,49 +2752,12 @@ fn sort_array(v: &[u8], out: &mut impl EmitOut) -> Result<(), Error> {
         });
     }
     let elems = collect_array_elems(t, 0, t.len())?;
-    let mut pieces: Vec<&[u8]> = elems.iter().map(|&(s, e)| &t[s..e]).collect();
     // Strict: all numbers or all strings.
-    let mut kind: Option<bool> = None; // true=num, false=str
-    for p in &pieces {
-        let ta = trim_json(p);
-        let is_num = parse_f64(ta).is_ok();
-        let is_str = json_string_content(ta).is_some();
-        if is_num == is_str {
-            return Err(Error::Jmespath {
-                msg: "sort: invalid element type",
-            });
-        }
-        match kind {
-            None => kind = Some(is_num),
-            Some(k) if k != is_num => {
-                return Err(Error::Jmespath {
-                    msg: "sort: mixed number/string array",
-                });
-            }
-            _ => {}
-        }
-    }
-    pieces.sort_by(|a, b| {
-        let ta = trim_json(a);
-        let tb = trim_json(b);
-        if let (Ok(na), Ok(nb)) = (parse_f64(ta), parse_f64(tb)) {
-            na.partial_cmp(&nb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        } else if let (Some(sa), Some(sb)) = (json_string_content(ta), json_string_content(tb)) {
-            sa.cmp(sb)
-        } else {
-            ta.cmp(tb)
-        }
-    });
-    out.emit_byte(b'[')?;
-    for (i, p) in pieces.iter().enumerate() {
-        if i > 0 {
-            out.emit_byte(b',')?;
-        }
-        out.emit_bytes(p)?;
-    }
-    out.emit_byte(b']')?;
-    Ok(())
+    let keys = elems.iter().map(|&(s, e)| SortKey::new(trim_json(&t[s..e])));
+    let order = sorted_order(keys).ok_or(Error::Jmespath {
+        msg: "sort requires all numbers or all strings",
+    })?;
+    emit_in_order(t, &elems, &order, out)
 }
 
 fn join_array(arr: &[u8], sep: &[u8], out: &mut impl EmitOut) -> Result<(), Error> {
@@ -2936,6 +2767,7 @@ fn join_array(arr: &[u8], sep: &[u8], out: &mut impl EmitOut) -> Result<(), Erro
         });
     }
     let elems = collect_array_elems(arr, 0, arr.len())?;
+    let sep = text(sep);
     let mut s = Vec::new();
     for (i, &(a, b)) in elems.iter().enumerate() {
         let el = trim_json(&arr[a..b]);
@@ -2943,15 +2775,11 @@ fn join_array(arr: &[u8], sep: &[u8], out: &mut impl EmitOut) -> Result<(), Erro
             msg: "join array elements must be strings",
         })?;
         if i > 0 {
-            // sep is wire content; unescape for output body
-            let sep_u = unescape_string_content(sep).unwrap_or_else(|| sep.to_vec());
-            s.extend_from_slice(&sep_u);
+            s.extend_from_slice(&sep);
         }
-        let cu = unescape_string_content(c).unwrap_or_else(|| c.to_vec());
-        s.extend_from_slice(&cu);
+        s.extend_from_slice(&text(c));
     }
-    write_json_string_out(out, std::str::from_utf8(&s).unwrap_or(""))?;
-    Ok(())
+    write_text(out, &s)
 }
 
 fn array_reduce(arr: &[u8], which: &str, out: &mut impl EmitOut) -> Result<(), Error> {
@@ -2975,69 +2803,55 @@ fn array_reduce(arr: &[u8], which: &str, out: &mut impl EmitOut) -> Result<(), E
         }
     }
 
-    // Classify: all numbers or all strings (for max/min); sum/avg numbers only.
-    let mut nums: Vec<f64> = Vec::new();
-    let mut strs: Vec<Vec<u8>> = Vec::new();
-    let mut saw_num = false;
-    let mut saw_str = false;
+    // All numbers, or all strings (max/min only).
+    let mut keys = Vec::with_capacity(elems.len());
     for &(s, e) in &elems {
-        let t = trim_json(&arr[s..e]);
-        if let Ok(n) = parse_f64(t) {
-            saw_num = true;
-            nums.push(n);
-        } else if let Some(c) = json_string_content(t) {
-            saw_str = true;
-            strs.push(unescape_string_content(c).unwrap_or_else(|| c.to_vec()));
-        } else {
-            return Err(Error::Jmespath {
-                msg: "max/min/sum/avg: invalid array element type",
-            });
-        }
+        let key = SortKey::new(trim_json(&arr[s..e])).ok_or(Error::Jmespath {
+            msg: "max/min/sum/avg: invalid array element type",
+        })?;
+        keys.push(key);
     }
-    if saw_num && saw_str {
+    if keys.iter().any(|k| k.compare(&keys[0]).is_none()) {
         return Err(Error::Jmespath {
             msg: "max/min/sum/avg: mixed number/string array",
         });
     }
 
-    match which {
-        "sum" | "avg" => {
-            if saw_str {
-                return Err(Error::Jmespath {
-                    msg: "sum/avg require number array",
-                });
-            }
-            let sum: f64 = nums.iter().sum();
-            let r = if which == "avg" {
-                sum / nums.len() as f64
-            } else {
-                sum
-            };
-            out.emit_bytes(format_number(r).as_bytes())?;
-        }
-        "max" | "min" => {
-            if saw_num {
-                let r = if which == "max" {
-                    nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-                } else {
-                    nums.iter().cloned().fold(f64::INFINITY, f64::min)
-                };
-                out.emit_bytes(format_number(r).as_bytes())?;
-            } else {
-                let best = if which == "max" {
-                    strs.iter().max().cloned()
-                } else {
-                    strs.iter().min().cloned()
-                };
-                match best {
-                    Some(s) => write_json_string_out(out, std::str::from_utf8(&s).unwrap_or(""))?,
-                    None => out.emit_bytes(b"null")?,
+    if matches!(which, "sum" | "avg") {
+        let mut sum = 0.0;
+        for key in &keys {
+            match key {
+                SortKey::Number(n, _) => sum += n,
+                SortKey::Text(_) => {
+                    return Err(Error::Jmespath {
+                        msg: "sum/avg require number array",
+                    })
                 }
             }
         }
-        _ => out.emit_bytes(b"null")?,
+        let r = if which == "avg" {
+            sum / keys.len() as f64
+        } else {
+            sum
+        };
+        return out.emit_bytes(format_number(r).as_bytes());
     }
-    Ok(())
+    let by_value = |a: &&SortKey<'_>, b: &&SortKey<'_>| {
+        a.compare(b).unwrap_or(std::cmp::Ordering::Equal)
+    };
+    let best = if which == "max" {
+        keys.iter().max_by(by_value)
+    } else {
+        keys.iter().min_by(by_value)
+    };
+    match best {
+        Some(SortKey::Text(t)) => write_text(out, t),
+        Some(key @ SortKey::Number(n, _)) => match key.large_integer() {
+            Some(digits) => out.emit_bytes(digits),
+            None => out.emit_bytes(format_number(*n).as_bytes()),
+        },
+        None => out.emit_bytes(b"null"),
+    }
 }
 
 /// JSON text of a computed number: `null` once it has overflowed.

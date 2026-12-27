@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- JMESPath compares values by what they mean, not by how they are written.
+  `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
+  `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
+  `1.0` as the same number (also inside arrays and objects), and integers above
+  2^53 as different when their digits differ. A filter such as `[?name == 'café']`
+  used to skip rows that spelled the name with escapes.
+- JMESPath `contains(text, '')` is `true`; it used to panic. Comparing two deeply
+  nested values no longer overflows the stack, which aborted the whole process.
+- JMESPath `reverse` returned `""` for text outside ASCII and scrambled escapes.
+  `length`, `join`, `max`, `min`, `starts_with`, `ends_with` and `contains` took
+  escaped emoji (`"\ud83d\ude00"`) for twelve characters, and `to_number` gave
+  `null` for digits written as escapes.
 - A deeply nested document no longer overflows the stack, which aborted the whole
   process, in `check_depth`, `check_document` and `measure_depth` (with a high or no
   limit) or in `validate_unique_keys_deep`. None of them recurse any more, and
@@ -57,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `derive` now declare it).
 
 ### Performance
+- JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:
+  54 ms to 2.3 ms), and `sort` reads each value once (20,000 numbers: 27 ms to 5 ms).
 - `merge_patch` and `merge_object_shallow` scan each object once and move each byte
   at most once, instead of once per key. Naming 100 of 1000 members is about 100
   times faster; a one-key patch is up to four times faster.
