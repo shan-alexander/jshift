@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Infinite and NaN `f32`/`f64` values are written as `null`, as in `serde_json`.
+  They used to be written as `inf` and `NaN`, which made the document invalid.
+  JMESPath results that overflow (`sum`, `avg`, `abs`, ...) are `null` too.
+- Reading a number accepts only JSON numbers. `+5`, `007`, `.5`, `5.`, `inf` and
+  `NaN` used to be read, and `1e400` became infinity; they are now refused, and
+  JMESPath `to_number` gives `null` for such text instead of copying it out.
+- `from_json_string` and `String` reads refuse `"\u+041"`, which was read as `"A"`.
 - `merge_patch`, `merge_patch_at` and `merge_object_shallow` leave the document
   unchanged when they return an error. A patch that was broken part way through
   (or a broken document) used to be applied up to that point: `[1,2]` became `{}`.

@@ -20,12 +20,14 @@
 use crate::convert::escape_json_key;
 use crate::error::Error;
 use crate::index::IndexedDocument;
+use crate::key_eq::hex4;
 use crate::project::plan::{MissingPolicy, ProjectPlan, ProjectStyle};
 use crate::project::select::{
     resolve_index, resolve_slice, ArraySelect, CmpOp, HashField, ObjectSelect, SelectExpr,
 };
 use crate::project::sink::EmitOut;
 use crate::scan::{find_string_end, skip_value, skip_whitespace};
+use crate::strict::is_number;
 
 pub(crate) struct EmitCtx<'a> {
     pub plan: &'a ProjectPlan,
@@ -1219,7 +1221,11 @@ fn trim_json(v: &[u8]) -> &[u8] {
     &v[s..end]
 }
 
+/// Read a JSON number. One too large for `f64` compares as infinity.
 fn parse_f64(v: &[u8]) -> Result<f64, ()> {
+    if !is_number(v) {
+        return Err(());
+    }
     let s = std::str::from_utf8(v).map_err(|_| ())?;
     s.parse().map_err(|_| ())
 }
@@ -2337,13 +2343,11 @@ fn emit_call(
             let t = trim_json(&v);
             if let Some(s) = json_string_content(t) {
                 // Unescape for parse (simple path: raw content without escapes common in suite).
-                if let Ok(s) = std::str::from_utf8(s) {
-                    if s.parse::<f64>().is_ok() {
-                        out.emit_bytes(s.as_bytes())?;
-                        return Ok(());
-                    }
+                if is_number(s) {
+                    out.emit_bytes(s)?;
+                    return Ok(());
                 }
-            } else if parse_f64(t).is_ok() {
+            } else if is_number(t) {
                 out.emit_bytes(t)?;
                 return Ok(());
             }
@@ -2781,9 +2785,7 @@ fn unescape_string_content(content: &[u8]) -> Option<Vec<u8>> {
             b'b' => out.push(0x08),
             b'f' => out.push(0x0c),
             b'u' if i + 4 < content.len() => {
-                let hex = std::str::from_utf8(&content[i + 1..i + 5]).ok()?;
-                let cp = u32::from_str_radix(hex, 16).ok()?;
-                let ch = char::from_u32(cp)?;
+                let ch = char::from_u32(hex4(&content[i + 1..])?)?;
                 let mut buf = [0u8; 4];
                 out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 i += 4;
@@ -3038,8 +3040,11 @@ fn array_reduce(arr: &[u8], which: &str, out: &mut impl EmitOut) -> Result<(), E
     Ok(())
 }
 
+/// JSON text of a computed number: `null` once it has overflowed.
 fn format_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
+    if !n.is_finite() {
+        "null".to_owned()
+    } else if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else {
         format!("{n}")
