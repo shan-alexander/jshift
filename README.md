@@ -61,7 +61,7 @@ instead of scanning from the start for each. To edit several, call
 Paths match key bytes as written in the document. A key written with escapes
 (`"\u0061"`) is also found by its plain spelling (`a`) when no key matches byte
 for byte; this applies to find, mutate, delete, upsert, rename, indexed
-lookups and `project_paths` field lists, not yet to JMESPath field access.
+lookups and JMESPath field access, but not yet to `project_paths` field lists.
 
 ### TypedDoc (typed without Value)
 

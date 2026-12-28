@@ -188,26 +188,27 @@ pub(crate) fn find_value_offsets(json: &[u8], path: &[PathSegment]) -> Result<(u
         });
     }
 
-    match &path[0] {
-        PathSegment::Key(_) => {
+    let first_val = match &path[0] {
+        PathSegment::Key(key) => {
             if byte_at(json, pos)? != b'{' {
                 return Err(Error::InvalidJsonSyntax {
                     pos,
                     msg: "Expected opening brace '{' for object",
                 });
             }
-            find_in_object_offsets(json, pos + 1, path)
+            find_object_key_val_start(json, pos + 1, key.as_bytes())?
         }
-        PathSegment::Index(_) => {
+        PathSegment::Index(idx) => {
             if byte_at(json, pos)? != b'[' {
                 return Err(Error::InvalidJsonSyntax {
                     pos,
                     msg: "Expected opening bracket '[' for array",
                 });
             }
-            find_in_array_offsets(json, pos + 1, path)
+            find_array_elem_val_start(json, pos + 1, *idx)?
         }
-    }
+    };
+    walk_path(json, first_val, &path[1..])
 }
 
 /// Resolve `path` starting from a value that begins at `val_start` (absolute offset).
@@ -232,39 +233,49 @@ pub(crate) fn find_from_value(
             msg: "Unexpected EOF",
         });
     }
-    match &path[0] {
-        PathSegment::Key(_) => {
-            if json[val_start] != b'{' {
-                return Err(Error::TypeMismatch {
-                    expected: "object",
-                    found: "primitive/array",
-                });
-            }
-            find_in_object_offsets(json, val_start + 1, path)
-        }
-        PathSegment::Index(_) => {
-            if json[val_start] != b'[' {
-                return Err(Error::TypeMismatch {
-                    expected: "array",
-                    found: "primitive/object",
-                });
-            }
-            find_in_array_offsets(json, val_start + 1, path)
-        }
-    }
+    walk_path(json, val_start, path)
 }
 
-/// Recursively or iteratively scans an object starting after the '{' or after a key-value comma.
-fn find_in_object_offsets(
+/// Walk `path` iteratively from the value at `val_start`, returning the target value's
+/// `(start, end)` byte offsets. Uses no recursion, so arbitrarily deep paths cannot
+/// overflow the stack.
+fn walk_path(
     json: &[u8],
-    mut pos: usize,
+    mut val_start: usize,
     path: &[PathSegment],
 ) -> Result<(usize, usize), Error> {
-    let target_key = match &path[0] {
-        PathSegment::Key(key) => key.as_bytes(),
-        _ => return Err(Error::PathNotFound),
-    };
+    for segment in path {
+        match segment {
+            PathSegment::Key(key) => {
+                if json[val_start] != b'{' {
+                    return Err(Error::TypeMismatch {
+                        expected: "object",
+                        found: "primitive/array",
+                    });
+                }
+                val_start = find_object_key_val_start(json, val_start + 1, key.as_bytes())?;
+            }
+            PathSegment::Index(idx) => {
+                if json[val_start] != b'[' {
+                    return Err(Error::TypeMismatch {
+                        expected: "array",
+                        found: "primitive/object",
+                    });
+                }
+                val_start = find_array_elem_val_start(json, val_start + 1, *idx)?;
+            }
+        }
+    }
+    let val_end = skip_value(json, val_start)?;
+    Ok((val_start, val_end))
+}
 
+/// Scans an object starting after `'{'` for `target_key` and returns the value's start offset.
+fn find_object_key_val_start(
+    json: &[u8],
+    mut pos: usize,
+    target_key: &[u8],
+) -> Result<usize, Error> {
     // First member that matches only once its escapes are decoded. A raw match
     // anywhere in the object still wins.
     let mut escaped = None;
@@ -316,7 +327,7 @@ fn find_in_object_offsets(
         }
 
         if key == target_key {
-            return descend(json, val_start, path);
+            return Ok(val_start);
         }
         if escaped.is_none() && escaped_key_is(key, target_key) {
             escaped = Some(val_start);
@@ -342,51 +353,15 @@ fn find_in_object_offsets(
             });
         }
     }
-    match escaped {
-        Some(val_start) => descend(json, val_start, path),
-        None => Err(Error::PathNotFound),
-    }
+    escaped.ok_or(Error::PathNotFound)
 }
 
-/// Continue a path walk at the value of the member that matched `path[0]`.
-fn descend(json: &[u8], val_start: usize, path: &[PathSegment]) -> Result<(usize, usize), Error> {
-    if path.len() == 1 {
-        let val_end = skip_value(json, val_start)?;
-        return Ok((val_start, val_end));
-    }
-    match &path[1] {
-        PathSegment::Key(_) => {
-            if json[val_start] == b'{' {
-                return find_in_object_offsets(json, val_start + 1, &path[1..]);
-            }
-            Err(Error::TypeMismatch {
-                expected: "object",
-                found: "primitive/array",
-            })
-        }
-        PathSegment::Index(_) => {
-            if json[val_start] == b'[' {
-                return find_in_array_offsets(json, val_start + 1, &path[1..]);
-            }
-            Err(Error::TypeMismatch {
-                expected: "array",
-                found: "primitive/object",
-            })
-        }
-    }
-}
-
-/// Recursively scans an array starting after the '[' or after an element comma.
-fn find_in_array_offsets(
+/// Scans an array starting after `'['` for `target_idx` and returns the element's start offset.
+fn find_array_elem_val_start(
     json: &[u8],
     mut pos: usize,
-    path: &[PathSegment],
-) -> Result<(usize, usize), Error> {
-    let target_idx = match path[0] {
-        PathSegment::Index(idx) => idx,
-        _ => return Err(Error::PathNotFound),
-    };
-
+    target_idx: usize,
+) -> Result<usize, Error> {
     // Skip elements to reach the target index
     for _ in 0..target_idx {
         pos = skip_whitespace(json, pos);
@@ -424,35 +399,7 @@ fn find_in_array_offsets(
         });
     }
 
-    let val_start = pos;
-    if path.len() == 1 {
-        let val_end = skip_value(json, val_start)?;
-        return Ok((val_start, val_end));
-    }
-
-    // Descend without scanning the rest of this element when nested paths remain.
-    match &path[1] {
-        PathSegment::Key(_) => {
-            if json[val_start] == b'{' {
-                find_in_object_offsets(json, val_start + 1, &path[1..])
-            } else {
-                Err(Error::TypeMismatch {
-                    expected: "object",
-                    found: "primitive/array",
-                })
-            }
-        }
-        PathSegment::Index(_) => {
-            if json[val_start] == b'[' {
-                find_in_array_offsets(json, val_start + 1, &path[1..])
-            } else {
-                Err(Error::TypeMismatch {
-                    expected: "array",
-                    found: "primitive/object",
-                })
-            }
-        }
-    }
+    Ok(pos)
 }
 
 pub(crate) fn scan_backwards_whitespace(json: &[u8], mut pos: usize) -> usize {

@@ -13,6 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on `{"\\u0061": 1}` with `["a"]` now gives `{"\\u0061":1}` instead of `{}`.
   A key that matches byte for byte still wins. Compact, PreserveSource, Pretty,
   indexed projection and `MissingPolicy::Error` all follow the same rule.
+- Deep JSON paths in `find_value`, `mutate_value` and `IndexedDocument::find`
+  no longer recurse on path length, so arbitrarily deep paths cannot overflow the
+  stack.
+- `parse_jmespath_expr` and `select_from_project_path` refuse expressions or
+  projection paths nested more than 128 levels deep with `LimitExceeded` instead
+  of overflowing the stack while parsing, dropping, or evaluating.
+- JMESPath `merge` writes a key once when more than one of its objects has it,
+  with the value from the last object that has it, as the JMESPath spec says.
+  It used to write the key once per object, and because jshift reads the first
+  of two duplicate keys, looking up `.a` on the result of merging `{"a": 1}` and `{"a": 2}` gave `1`.
+  The key stays where it first appeared. Keys that are spelled differently but
+  are the same key once decoded, such as `"a"` and `"\u0061"`, count as one
+  key and are written in the spelling without escapes when there is one.
 - JMESPath compares values by what they mean, not by how they are written.
   `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
   `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
@@ -72,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with
   and without default features (broken intra-doc links; examples that need
   `derive` now declare it).
+- JMESPath field access finds keys written with escapes by their plain spelling,
+  as path lookups already did: `a`, `a.b`, `{x: a}`, `[a, b]`, projections and filters
+  now read `{"\u0061": 1}`. A key that matches byte for byte still wins, then the
+  first escaped one. `project_paths` field lists still match byte for byte.
 
 ### Performance
 - JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:

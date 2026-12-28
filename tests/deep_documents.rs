@@ -2,8 +2,9 @@
 //! threads with 2 MiB of stack, and an overflow aborts the whole test program.
 
 use jshift::{
-    Error, Limits, check_depth, check_document, measure_depth, merge_patch, merge_patch_at,
-    parse_path, validate_unique_keys_deep,
+    Error, IndexedDocument, Limits, PathSegment, check_depth, check_document, find_value,
+    measure_depth, merge_patch, merge_patch_at, mutate_value, parse_jmespath_expr, parse_path,
+    project_jmespath, select_from_project_path, validate_unique_keys_deep,
 };
 
 const DEEP: usize = 200_000;
@@ -152,4 +153,113 @@ fn a_merge_patch_at_the_limit_applies() {
     )
     .unwrap();
     assert_eq!(measure_depth(&doc), Ok(DEEP_PATCH + 1));
+}
+
+#[test]
+fn path_find_and_mutate_take_any_depth() {
+    let levels = DEEP_PATCH;
+
+    // Deep objects: find, mutate, and indexed lookup.
+    let mut obj_doc = objects(levels, "1");
+    let obj_path = vec![PathSegment::Key("a"); levels];
+    assert_eq!(find_value(&obj_doc, &obj_path), Ok(&b"1"[..]));
+    let idx = IndexedDocument::empty(&obj_doc);
+    assert_eq!(idx.find(&obj_path), Ok(&b"1"[..]));
+    mutate_value(&mut obj_doc, &obj_path, b"42").unwrap();
+    assert_eq!(find_value(&obj_doc, &obj_path), Ok(&b"42"[..]));
+
+    // Type mismatch and missing key at the bottom of a deep path.
+    let mut too_deep_key = obj_path.clone();
+    too_deep_key.push(PathSegment::Key("b"));
+    assert_eq!(
+        find_value(&obj_doc, &too_deep_key),
+        Err(Error::TypeMismatch {
+            expected: "object",
+            found: "primitive/array",
+        })
+    );
+    let mut wrong_leaf = vec![PathSegment::Key("a"); levels - 1];
+    wrong_leaf.push(PathSegment::Key("b"));
+    assert_eq!(find_value(&obj_doc, &wrong_leaf), Err(Error::PathNotFound));
+
+    // Deep arrays: find and mutate.
+    let mut arr_doc = arrays(levels);
+    let arr_path = vec![PathSegment::Index(0); levels];
+    assert_eq!(find_value(&arr_doc, &arr_path), Ok(&b"1"[..]));
+    mutate_value(&mut arr_doc, &arr_path, b"99").unwrap();
+    assert_eq!(find_value(&arr_doc, &arr_path), Ok(&b"99"[..]));
+}
+
+#[test]
+fn jmespath_rejects_excessive_nesting() {
+    let n = DEEP_PATCH;
+    let cases = [
+        format!("{}a{}", "(".repeat(n), ")".repeat(n)),
+        format!("{}a", "!".repeat(n)),
+        format!("{}a", "&".repeat(n)),
+        format!("{}a{}", "[".repeat(n), "]".repeat(n)),
+        format!("{}a{}", "{a:".repeat(n), "}".repeat(n)),
+        format!("{}a{}", "f(".repeat(n), ")".repeat(n)),
+        format!("{}a{}", "[?".repeat(n), "]".repeat(n)),
+        format!("a{}", ".a".repeat(n)),
+        format!("a{}", "[0]".repeat(n)),
+        format!("a{}", "[]".repeat(n)),
+        format!("a{}", " | a".repeat(n)),
+        format!("a{}", " || a".repeat(n)),
+        format!("a{}", " && a".repeat(n)),
+    ];
+    for expr in &cases {
+        assert_eq!(
+            parse_jmespath_expr(expr),
+            Err(too_deep(128)),
+            "expected LimitExceeded for len={}",
+            expr.len()
+        );
+        assert_eq!(
+            project_jmespath(br#"{"a":1}"#, expr),
+            Err(too_deep(128)),
+            "project_jmespath should return LimitExceeded"
+        );
+    }
+
+    let deep_proj_path = format!("a{}", ".a".repeat(n));
+    assert!(matches!(
+        select_from_project_path(&deep_proj_path),
+        Err(Error::LimitExceeded {
+            kind: "depth",
+            limit: 128,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn jmespath_allows_at_limit_and_wide_expressions() {
+    // Exact boundary: 128 levels of nesting passes, 129 fails.
+    let ok_parens = format!("{}a{}", "(".repeat(128), ")".repeat(128));
+    let bad_parens = format!("{}a{}", "(".repeat(129), ")".repeat(129));
+    assert_eq!(project_jmespath(br#"{"a":7}"#, &ok_parens).unwrap(), b"7");
+    assert_eq!(parse_jmespath_expr(&bad_parens), Err(too_deep(128)));
+
+    let ok_dots = format!("a{}", ".a".repeat(128));
+    let bad_dots = format!("a{}", ".a".repeat(129));
+    assert!(parse_jmespath_expr(&ok_dots).is_ok());
+    assert_eq!(parse_jmespath_expr(&bad_dots), Err(too_deep(128)));
+
+    let ok_proj_path = format!("a{}", ".a".repeat(127));
+    let bad_proj_path = format!("a{}", ".a".repeat(128));
+    assert!(select_from_project_path(&ok_proj_path).is_ok());
+    assert_eq!(select_from_project_path(&bad_proj_path), Err(too_deep(128)));
+
+    // Breadth (flat lists and hashes) is not nesting depth.
+    let wide_list = format!("[{}]", vec!["a"; 300].join(","));
+    assert!(parse_jmespath_expr(&wide_list).is_ok());
+    let wide_hash = format!(
+        "{{{}}}",
+        (0..300)
+            .map(|i| format!("k{i}:a"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(parse_jmespath_expr(&wide_hash).is_ok());
 }

@@ -277,19 +277,23 @@ impl ObjectKeyIndex {
     /// assert_eq!(&json[start..end], b"1");
     /// ```
     pub fn get(&self, key: &[u8]) -> Option<(usize, usize)> {
-        self.get_exact(key).or_else(|| {
-            if !self.has_escapes {
-                return None;
-            }
-            self.entries
-                .iter()
-                .filter(|(wire, _)| crate::key_eq::escaped_key_is(wire, key))
-                .map(|(_, &(s, e))| (s as usize, e as usize))
-                .min()
-        })
+        self.get_exact(key).or_else(|| self.get_decoded(key))
     }
 
-    /// Byte-for-byte lookup, for projection, which does not decode keys.
+    /// First member (by position) whose escaped key decodes to `literal`.
+    /// Only keys written with escapes are considered.
+    pub(crate) fn get_decoded(&self, literal: &[u8]) -> Option<(usize, usize)> {
+        if !self.has_escapes {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|(wire, _)| crate::key_eq::escaped_key_is(wire, literal))
+            .map(|(_, &(s, e))| (s as usize, e as usize))
+            .min()
+    }
+
+    /// Byte-for-byte lookup on the on-wire key.
     pub(crate) fn get_exact(&self, key: &[u8]) -> Option<(usize, usize)> {
         self.entries
             .get(key)
