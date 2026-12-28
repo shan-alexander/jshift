@@ -72,7 +72,15 @@ pub(crate) fn emit_value(
         }
         SelectExpr::Field(key) | SelectExpr::FieldQuoted(key) => {
             let wire = escape_json_key(key);
-            match find_object_value_span_idx(json, start, end, wire.as_bytes(), ctx.index) {
+            let found = find_object_value_span_idx(
+                json,
+                start,
+                end,
+                wire.as_bytes(),
+                Some(key.as_str()),
+                ctx.index,
+            );
+            match found {
                 Ok((s, e)) => {
                     out.emit_bytes(&json[s..e])?;
                     Ok(())
@@ -356,7 +364,14 @@ fn resolve_focus_idx(
         SelectExpr::Paren(inner) => resolve_focus_idx(json, start, end, inner, index),
         SelectExpr::Field(key) | SelectExpr::FieldQuoted(key) => {
             let wire = escape_json_key(key);
-            match find_object_value_span_idx(json, start, end, wire.as_bytes(), index) {
+            match find_object_value_span_idx(
+                json,
+                start,
+                end,
+                wire.as_bytes(),
+                Some(key.as_str()),
+                index,
+            ) {
                 Ok((s, e)) => Ok(Some((s, e))),
                 Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => Ok(None),
                 Err(e) => Err(e),
@@ -365,11 +380,12 @@ fn resolve_focus_idx(
         SelectExpr::Object(obj) if obj.len() == 1 => {
             let key = obj.keys().next().unwrap();
             let child = obj.get(key).unwrap();
-            let (s, e) = match find_object_value_span_idx(json, start, end, key.as_bytes(), index) {
-                Ok(x) => x,
-                Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
-                Err(e) => return Err(e),
-            };
+            let (s, e) =
+                match find_object_value_span_idx(json, start, end, key.as_bytes(), None, index) {
+                    Ok(x) => x,
+                    Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
             if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
                 Ok(Some((s, e)))
             } else {
@@ -398,38 +414,59 @@ fn resolve_focus_idx(
     }
 }
 
+/// Value span of the member whose on-wire key is `key`.
+///
+/// With `logical` set (a JMESPath field name), a member whose escaped key
+/// decodes to it is used when no key matches byte for byte, as for path
+/// lookups. `None` keeps the match byte-for-byte.
 fn find_object_value_span_idx(
     json: &[u8],
     start: usize,
     end: usize,
     key: &[u8],
+    logical: Option<&str>,
     index: Option<&IndexedDocument<'_>>,
 ) -> Result<(usize, usize), Error> {
     let start = skip_whitespace(json, start);
     if start < json.len() && json[start] == b'{' {
         if let Some(doc) = index {
             if let Some(oi) = doc.object_index_at_open(start) {
-                return oi.get_exact(key).ok_or(Error::PathNotFound);
+                return oi
+                    .get_exact(key)
+                    .or_else(|| logical.and_then(|l| oi.get_decoded(l.as_bytes())))
+                    .ok_or(Error::PathNotFound);
             }
         }
     }
-    find_object_value_span(json, start, end, key)
+    find_object_value_span(json, start, end, key, logical)
+}
+
+/// Whether the on-wire key `wire` is written with escapes that decode to `logical`.
+fn escaped_match(wire: &[u8], logical: Option<&str>) -> bool {
+    logical.is_some_and(|l| crate::key_eq::escaped_key_is(wire, l.as_bytes()))
 }
 
 /// Byte offset of a field's value start (after `:`) without scanning the value body.
-/// Prior siblings are still skipped (required to reach the key).
+/// Prior siblings are still skipped (required to reach the key). `logical` as for
+/// [`find_object_value_span_idx`]; an escaped match is only taken once no key
+/// matches byte for byte, so that case scans the whole object.
 fn find_object_value_start(
     json: &[u8],
     start: usize,
     end: usize,
     key: &[u8],
+    logical: Option<&str>,
     index: Option<&IndexedDocument<'_>>,
 ) -> Result<usize, Error> {
     let start = skip_whitespace(json, start);
     if start < json.len() && json[start] == b'{' {
         if let Some(doc) = index {
             if let Some(oi) = doc.object_index_at_open(start) {
-                return oi.get_exact(key).map(|(s, _)| s).ok_or(Error::PathNotFound);
+                return oi
+                    .get_exact(key)
+                    .or_else(|| logical.and_then(|l| oi.get_decoded(l.as_bytes())))
+                    .map(|(s, _)| s)
+                    .ok_or(Error::PathNotFound);
             }
         }
     }
@@ -440,10 +477,11 @@ fn find_object_value_start(
         });
     }
     let mut pos = start + 1;
+    let mut escaped = None;
     loop {
         pos = skip_whitespace(json, pos);
         if pos >= end || json[pos] == b'}' {
-            return Err(Error::PathNotFound);
+            return escaped.ok_or(Error::PathNotFound);
         }
         if json[pos] != b'"' {
             return Err(Error::InvalidJsonSyntax {
@@ -467,13 +505,16 @@ fn find_object_value_start(
         if key_on_wire == key {
             return Ok(val_start);
         }
+        if escaped.is_none() && escaped_match(key_on_wire, logical) {
+            escaped = Some(val_start);
+        }
         // Skip non-matching values to continue the scan.
         let val_end = skip_value_smart(json, val_start, index)?;
         pos = skip_whitespace(json, val_end);
         if pos < json.len() && json[pos] == b',' {
             pos += 1;
         } else if pos < json.len() && json[pos] == b'}' {
-            return Err(Error::PathNotFound);
+            return escaped.ok_or(Error::PathNotFound);
         } else {
             return Err(Error::InvalidJsonSyntax {
                 pos,
@@ -514,7 +555,14 @@ fn resolve_focus_start_idx(
         SelectExpr::Paren(inner) => resolve_focus_start_idx(json, start, end, inner, index),
         SelectExpr::Field(key) | SelectExpr::FieldQuoted(key) => {
             let wire = escape_json_key(key);
-            match find_object_value_start(json, start, end, wire.as_bytes(), index) {
+            match find_object_value_start(
+                json,
+                start,
+                end,
+                wire.as_bytes(),
+                Some(key.as_str()),
+                index,
+            ) {
                 Ok(s) => Ok(Some(s)),
                 Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => Ok(None),
                 Err(e) => Err(e),
@@ -523,7 +571,7 @@ fn resolve_focus_start_idx(
         SelectExpr::Object(obj) if obj.len() == 1 => {
             let key = obj.keys().next().unwrap();
             let child = obj.get(key).unwrap();
-            let s = match find_object_value_start(json, start, end, key.as_bytes(), index) {
+            let s = match find_object_value_start(json, start, end, key.as_bytes(), None, index) {
                 Ok(s) => s,
                 Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
                 Err(e) => return Err(e),
@@ -1214,14 +1262,19 @@ fn find_object_value_span(
     start: usize,
     end: usize,
     key: &[u8],
+    logical: Option<&str>,
 ) -> Result<(usize, usize), Error> {
     let (_, members, _) = collect_object_members(json, start, end)?;
+    let mut escaped = None;
     for m in members {
         if m.key_on_wire == key {
             return Ok((m.val_start, m.val_end));
         }
+        if escaped.is_none() && escaped_match(m.key_on_wire, logical) {
+            escaped = Some((m.val_start, m.val_end));
+        }
     }
-    Err(Error::PathNotFound)
+    escaped.ok_or(Error::PathNotFound)
 }
 
 fn collect_array_elems(json: &[u8], start: usize, end: usize) -> Result<Vec<(usize, usize)>, Error> {
@@ -3035,14 +3088,18 @@ fn emit_multi_hash_fields_one_pass(
 ) -> Result<(), Error> {
     use std::collections::HashMap;
 
-    // on-wire key bytes → output slot indices (same source field can map to several outputs).
-    let mut want: HashMap<Vec<u8>, Vec<usize>> = HashMap::with_capacity(fields.len());
+    // on-wire key bytes → (field name, output slot indices); the same source
+    // field can map to several outputs.
+    let mut want: HashMap<Vec<u8>, (&str, Vec<usize>)> = HashMap::with_capacity(fields.len());
     for (i, f) in fields.iter().enumerate() {
         let name = match &f.expr {
-            SelectExpr::Field(k) | SelectExpr::FieldQuoted(k) => escape_json_key(k),
+            SelectExpr::Field(k) | SelectExpr::FieldQuoted(k) => k.as_str(),
             _ => unreachable!("caller guarantees pure Field/FieldQuoted"),
         };
-        want.entry(name.into_bytes()).or_default().push(i);
+        want.entry(escape_json_key(name).into_bytes())
+            .or_insert_with(|| (name, Vec::new()))
+            .1
+            .push(i);
     }
 
     let mut spans: Vec<Option<(usize, usize)>> = vec![None; fields.len()];
@@ -3060,8 +3117,11 @@ fn emit_multi_hash_fields_one_pass(
     // O(k) via object key map when this object was indexed.
     if let Some(doc) = ctx.index {
         if let Some(oi) = doc.object_index_at_open(obj_start) {
-            for (wire, idxs) in &want {
-                if let Some((vs, ve)) = oi.get_exact(wire) {
+            for (wire, (name, idxs)) in &want {
+                let span = oi
+                    .get_exact(wire)
+                    .or_else(|| oi.get_decoded(name.as_bytes()));
+                if let Some((vs, ve)) = span {
                     for &i in idxs {
                         spans[i] = Some((vs, ve));
                     }
@@ -3099,11 +3159,21 @@ fn emit_multi_hash_fields_one_pass(
         pos = skip_whitespace(json, pos);
         let vs = pos;
         let ve = skip_value_smart(json, vs, ctx.index)?;
-        if let Some(idxs) = want.get(key_on_wire) {
+        if let Some((_, idxs)) = want.get(key_on_wire) {
             for &i in idxs {
                 spans[i] = Some((vs, ve));
             }
             remaining -= 1;
+        } else if memchr::memchr(b'\\', key_on_wire).is_some() {
+            // Written with escapes: fill fields still unset whose name it decodes
+            // to. A later byte-for-byte match overwrites this, as in path lookups.
+            for (name, idxs) in want.values() {
+                if crate::key_eq::escaped_key_is(key_on_wire, name.as_bytes()) {
+                    for &i in idxs {
+                        spans[i].get_or_insert((vs, ve));
+                    }
+                }
+            }
         }
         pos = skip_whitespace(json, ve);
         if pos < json.len() && json[pos] == b',' {

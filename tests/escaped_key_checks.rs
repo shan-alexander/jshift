@@ -46,6 +46,6 @@ fn object_index_finds_escaped_keys() {
     let only = br#"{"\u0061":1}"#;
     let index = IndexedDocument::build_full(only, &[], &[""]).unwrap();
     assert_eq!(index.find(&parse_path("a")).unwrap(), b"1");
-    // Projection does not decode keys, indexed or not.
-    assert_eq!(project_jmespath(only, "a").unwrap(), b"null");
+    // JMESPath field access decodes keys too.
+    assert_eq!(project_jmespath(only, "a").unwrap(), b"1");
 }
