@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- JMESPath `merge` writes a key once when more than one of its objects has it,
+  with the value from the last object that has it, as the JMESPath spec says.
+  It used to write the key once per object, and because jshift reads the first
+  of two duplicate keys, looking up `.a` on the result of merging `{"a": 1}` and `{"a": 2}` gave `1`.
+  The key stays where it first appeared. Keys that are spelled differently but
+  are the same key once decoded, such as `"a"` and `"\u0061"`, count as one
+  key and are written in the spelling without escapes when there is one.
 - JMESPath compares values by what they mean, not by how they are written.
   `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
   `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
