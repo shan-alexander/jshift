@@ -20,7 +20,27 @@ use crate::project::select::{
     ArraySelect, CmpOp, HashField, ProjectPathSegment, SelectExpr,
 };
 
+/// Maximum nesting depth of a JMESPath expression or projection path.
+///
+/// Matches `serde_json` and [`Limits`](crate::Limits) defaults so hostile
+/// expressions cannot exhaust the stack while parsing, dropping, or evaluating.
+const MAX_EXPR_DEPTH: usize = 128;
+
+fn check_expr_depth(depth: usize) -> Result<(), Error> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(Error::LimitExceeded {
+            kind: "depth",
+            limit: MAX_EXPR_DEPTH,
+            found: depth,
+        });
+    }
+    Ok(())
+}
+
 /// Parse a JMESPath expression into a [`SelectExpr`].
+///
+/// Expressions nested more than 128 levels deep are refused with
+/// [`Error::LimitExceeded`] instead of overflowing the stack.
 pub fn parse_jmespath_expr(input: &str) -> Result<SelectExpr, Error> {
     let mut p = Parser::new(input);
     let expr = p.parse_pipe()?;
@@ -34,6 +54,8 @@ pub fn parse_jmespath_expr(input: &str) -> Result<SelectExpr, Error> {
 }
 
 /// Build [`SelectExpr`] from a keep-list path.
+///
+/// Paths with more than 128 segments are refused with [`Error::LimitExceeded`].
 pub fn select_from_project_path(path: &str) -> Result<SelectExpr, Error> {
     segs_to_select(&parse_project_path(path)?)
 }
@@ -121,6 +143,7 @@ fn segs_to_select(segs: &[ProjectPathSegment]) -> Result<SelectExpr, Error> {
     if segs.is_empty() {
         return Ok(SelectExpr::Identity);
     }
+    check_expr_depth(segs.len())?;
     let mut expr = SelectExpr::Identity;
     for seg in segs.iter().rev() {
         expr = match seg {
@@ -155,11 +178,24 @@ fn segs_to_select(segs: &[ProjectPathSegment]) -> Result<SelectExpr, Error> {
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, i: 0 }
+        Self { s, i: 0, depth: 0 }
+    }
+
+    fn enter(&mut self) -> Result<(), Error> {
+        self.depth += 1;
+        check_expr_depth(self.depth)
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, Error>) -> Result<T, Error> {
+        self.enter()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn eof(&self) -> bool {
@@ -202,11 +238,13 @@ impl<'a> Parser<'a> {
 
     // pipe → or → and → not → cmp → project
     fn parse_pipe(&mut self) -> Result<SelectExpr, Error> {
+        let saved_depth = self.depth;
         let mut left = self.parse_or()?;
         loop {
             self.skip_ws();
             if self.peek() == Some('|') && !self.starts_with("||") {
                 self.bump();
+                self.enter()?;
                 self.skip_ws();
                 if self.peek() == Some('[') {
                     let save = self.i;
@@ -225,36 +263,43 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.depth = saved_depth;
         Ok(left)
     }
 
     fn parse_or(&mut self) -> Result<SelectExpr, Error> {
+        let saved_depth = self.depth;
         let mut left = self.parse_and()?;
         loop {
             self.skip_ws();
             if self.starts_with("||") {
                 self.i += 2;
+                self.enter()?;
                 let right = self.parse_and()?;
                 left = SelectExpr::Or(Box::new(left), Box::new(right));
             } else {
                 break;
             }
         }
+        self.depth = saved_depth;
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<SelectExpr, Error> {
+        let saved_depth = self.depth;
         let mut left = self.parse_not()?;
         loop {
             self.skip_ws();
             if self.starts_with("&&") {
                 self.i += 2;
+                self.enter()?;
                 let right = self.parse_not()?;
                 left = SelectExpr::And(Box::new(left), Box::new(right));
             } else {
                 break;
             }
         }
+        self.depth = saved_depth;
         Ok(left)
     }
 
@@ -262,7 +307,7 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some('!') && !self.starts_with("!=") {
             self.bump();
-            let inner = self.parse_not()?;
+            let inner = self.nested(|p| p.parse_not())?;
             return Ok(SelectExpr::Not(Box::new(inner)));
         }
         self.parse_compare()
@@ -293,7 +338,7 @@ impl<'a> Parser<'a> {
             None
         };
         if let Some(op) = op {
-            let right = self.parse_project()?;
+            let right = self.nested(|p| p.parse_project())?;
             Ok(SelectExpr::Cmp {
                 op,
                 left: Box::new(left),
@@ -309,7 +354,7 @@ impl<'a> Parser<'a> {
         // Expression reference binds tighter than pipe: &foo.bar
         if self.peek() == Some('&') {
             self.bump();
-            let inner = self.parse_project()?;
+            let inner = self.nested(|p| p.parse_project())?;
             return Ok(SelectExpr::Expref(Box::new(inner)));
         }
         if self.peek() == Some('{') {
@@ -334,11 +379,13 @@ impl<'a> Parser<'a> {
 
     /// `.field`, `.*`, `[…]`, `(args)` suffixes after a projectable expr.
     fn parse_projection_suffixes(&mut self, mut expr: SelectExpr) -> Result<SelectExpr, Error> {
+        let saved_depth = self.depth;
         loop {
             self.skip_ws();
             match self.peek() {
                 Some('.') => {
                     self.bump();
+                    self.enter()?;
                     self.skip_ws();
                     if self.peek() == Some('*') {
                         self.bump();
@@ -401,6 +448,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Some('[') => {
+                    self.enter()?;
                     let bracket = self.parse_bracket_suffix()?;
                     expr = chain_sub(expr, bracket);
                 }
@@ -420,6 +468,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.depth = saved_depth;
         Ok(expr)
     }
 
@@ -432,7 +481,7 @@ impl<'a> Parser<'a> {
             }
             Some('&') => {
                 self.bump();
-                let inner = self.parse_project()?;
+                let inner = self.nested(|p| p.parse_project())?;
                 Ok(SelectExpr::Expref(Box::new(inner)))
             }
             Some('*') => {
@@ -441,7 +490,7 @@ impl<'a> Parser<'a> {
             }
             Some('(') => {
                 self.bump();
-                let e = self.parse_pipe()?;
+                let e = self.nested(|p| p.parse_pipe())?;
                 self.eat(')')?;
                 Ok(SelectExpr::Paren(Box::new(e)))
             }
@@ -487,7 +536,7 @@ impl<'a> Parser<'a> {
             return Ok(args);
         }
         loop {
-            args.push(self.parse_pipe()?);
+            args.push(self.nested(|p| p.parse_pipe())?);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {
@@ -546,7 +595,7 @@ impl<'a> Parser<'a> {
             };
             self.skip_ws();
             self.eat(':')?;
-            let expr = self.parse_pipe()?;
+            let expr = self.nested(|p| p.parse_pipe())?;
             fields.push(HashField::new(key, expr));
             self.skip_ws();
             match self.peek() {
@@ -583,7 +632,7 @@ impl<'a> Parser<'a> {
         // Filter `?` must be immediately after `[` (no whitespace): `foo[?x]` ok, `foo[ ?x]` error.
         if self.peek() == Some('?') {
             self.bump();
-            let pred = self.parse_pipe()?;
+            let pred = self.nested(|p| p.parse_pipe())?;
             self.eat(']')?;
             return Ok(SelectExpr::Array(ArraySelect::Filter {
                 pred: Box::new(pred),
@@ -650,7 +699,7 @@ impl<'a> Parser<'a> {
         // multi-select list
         let mut items = Vec::new();
         loop {
-            items.push(self.parse_pipe()?);
+            items.push(self.nested(|p| p.parse_pipe())?);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {

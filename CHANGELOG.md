@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Deep JSON paths in `find_value`, `mutate_value` and `IndexedDocument::find`
+  no longer recurse on path length, so arbitrarily deep paths cannot overflow the
+  stack.
+- `parse_jmespath_expr` and `select_from_project_path` refuse expressions or
+  projection paths nested more than 128 levels deep with `LimitExceeded` instead
+  of overflowing the stack while parsing, dropping, or evaluating.
 - JMESPath compares values by what they mean, not by how they are written.
   `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
   `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
