@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with
   and without default features (broken intra-doc links; examples that need
   `derive` now declare it).
+- JMESPath field access finds keys written with escapes by their plain spelling,
+  as path lookups already did: `a`, `a.b`, `{x: a}`, `[a, b]`, projections and filters
+  now read `{"\u0061": 1}`. A key that matches byte for byte still wins, then the
+  first escaped one. `project_paths` field lists still match byte for byte.
 
 ### Performance
 - JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:
