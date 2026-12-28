@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Deep JSON paths in `find_value`, `mutate_value` and `IndexedDocument::find`
+  no longer recurse on path length, so arbitrarily deep paths cannot overflow the
+  stack.
+- `parse_jmespath_expr` and `select_from_project_path` refuse expressions or
+  projection paths nested more than 128 levels deep with `LimitExceeded` instead
+  of overflowing the stack while parsing, dropping, or evaluating.
 - JMESPath `merge` writes a key once when more than one of its objects has it,
   with the value from the last object that has it, as the JMESPath spec says.
   It used to write the key once per object, and because jshift reads the first
