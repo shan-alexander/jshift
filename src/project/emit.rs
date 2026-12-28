@@ -367,7 +367,13 @@ fn resolve_focus_idx(
             let child = obj.get(key).unwrap();
             let (s, e) = match find_object_value_span_idx(json, start, end, key.as_bytes(), index) {
                 Ok(x) => x,
-                Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
+                Err(Error::PathNotFound) => {
+                    match find_escaped_object_value_span(json, start, end, key, index) {
+                        Some(x) => x,
+                        None => return Ok(None),
+                    }
+                }
+                Err(Error::TypeMismatch { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
@@ -525,7 +531,13 @@ fn resolve_focus_start_idx(
             let child = obj.get(key).unwrap();
             let s = match find_object_value_start(json, start, end, key.as_bytes(), index) {
                 Ok(s) => s,
-                Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
+                Err(Error::PathNotFound) => {
+                    match find_escaped_object_value_span(json, start, end, key, index) {
+                        Some((s, _)) => s,
+                        None => return Ok(None),
+                    }
+                }
+                Err(Error::TypeMismatch { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
@@ -1298,6 +1310,103 @@ fn emit_object(
     emit_object_preserve(json, start, end, sel, ctx, out)
 }
 
+/// Selected key that an on-wire key written with escapes decodes to, if any.
+///
+/// `project_paths` field lists name keys by their plain spelling, like path
+/// lookups: a key that matches byte for byte wins, otherwise keys whose escapes
+/// decode to the name are kept.
+fn escaped_selected_key<'s>(sel: &'s ObjectSelect, wire: &[u8]) -> Option<&'s str> {
+    memchr::memchr(b'\\', wire)?;
+    sel.fields
+        .keys()
+        .find(|k| crate::key_eq::escaped_key_is(wire, k.as_bytes()))
+        .map(String::as_str)
+}
+
+/// Value span of the first member whose escaped key decodes to `logical`,
+/// ignoring byte-for-byte matches (the caller already looked for those).
+fn find_escaped_object_value_span(
+    json: &[u8],
+    start: usize,
+    end: usize,
+    logical: &str,
+    index: Option<&IndexedDocument<'_>>,
+) -> Option<(usize, usize)> {
+    let start = skip_whitespace(json, start);
+    if start >= json.len() || json[start] != b'{' {
+        return None;
+    }
+    if let Some(doc) = index {
+        if let Some(oi) = doc.object_index_at_open(start) {
+            return oi.get(logical.as_bytes());
+        }
+    }
+    let (_, members, _) = collect_object_members(json, start, end).ok()?;
+    members
+        .iter()
+        .find(|m| crate::key_eq::escaped_key_is(m.key_on_wire, logical.as_bytes()))
+        .map(|m| (m.val_start, m.val_end))
+}
+
+/// One kept member of a keep-list object, waiting to be written.
+///
+/// Only used once a key written with escapes may stand in for a selected key:
+/// a later byte-for-byte match wins over it, so members after it are held back
+/// until the object has been scanned.
+struct HeldMember<'a> {
+    key_open: usize,
+    key_inner_end: usize,
+    val_start: usize,
+    child: &'a SelectExpr,
+    /// Selected key this member satisfies.
+    sel_key: &'a str,
+    /// Matched only after decoding escapes.
+    escaped: bool,
+}
+
+/// Write one kept member: separator, key, colon and the projected value.
+#[allow(clippy::too_many_arguments)]
+fn emit_kept_member(
+    json: &[u8],
+    key_open: usize,
+    key_inner_end: usize,
+    val_start: usize,
+    end: usize,
+    child: &SelectExpr,
+    wrote: usize,
+    ctx: &mut EmitCtx<'_>,
+    out: &mut impl EmitOut,
+) -> Result<(), Error> {
+    if wrote > 0 {
+        out.emit_byte(b',')?;
+    }
+    // Compact: no indent depth / pretty newline; Pretty: full bookkeeping.
+    let compact = matches!(ctx.plan.style, ProjectStyle::Compact);
+    if !compact {
+        maybe_pretty_newline_indent(ctx, out, true)?;
+    }
+    // key + colon (compact / pretty)
+    out.emit_bytes(&json[key_open..key_inner_end + 1])?;
+    match ctx.plan.style {
+        ProjectStyle::Pretty { .. } => out.emit_bytes(b": ")?,
+        _ => out.emit_byte(b':')?,
+    }
+    // Open-ended child bound: descent uses value start; Identity still needs a real end.
+    let child_end = if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
+        skip_value_smart(json, val_start, ctx.index)?
+    } else {
+        end
+    };
+    if compact {
+        emit_value(json, val_start, child_end, child, ctx, out)
+    } else {
+        ctx.depth += 1;
+        let r = emit_value(json, val_start, child_end, child, ctx, out);
+        ctx.depth -= 1;
+        r
+    }
+}
+
 /// Keep-list / multi-field object emit without pre-scanning huge kept values.
 fn emit_object_selective(
     json: &[u8],
@@ -1326,6 +1435,8 @@ fn emit_object_selective(
     out.emit_byte(b'{')?;
     let mut wrote = 0usize;
     let mut pos = obj_start + 1;
+    // Members held back once an escaped key may stand in for a selected key.
+    let mut held: Option<Vec<HeldMember<'_>>> = None;
 
     while !remaining.is_empty() {
         pos = skip_whitespace(json, pos);
@@ -1358,34 +1469,29 @@ fn emit_object_selective(
         let val_start = pos;
 
         if let Some(child) = sel.fields.get(key_str) {
-            if wrote > 0 {
-                out.emit_byte(b',')?;
-            }
-            // Compact: no indent depth / pretty newline; Pretty: full bookkeeping.
-            let compact = matches!(ctx.plan.style, ProjectStyle::Compact);
-            if !compact {
-                maybe_pretty_newline_indent(ctx, out, true)?;
-            }
-            // key + colon (compact / pretty)
-            out.emit_bytes(&json[key_open..key_inner_end + 1])?;
-            match ctx.plan.style {
-                ProjectStyle::Pretty { .. } => out.emit_bytes(b": ")?,
-                _ => out.emit_byte(b':')?,
-            }
-            // Open-ended child bound: descent uses value start; Identity still needs a real end.
-            let child_end = if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
-                skip_value_smart(json, val_start, ctx.index)?
+            if let Some(held) = held.as_mut() {
+                held.push(HeldMember {
+                    key_open,
+                    key_inner_end,
+                    val_start,
+                    child,
+                    sel_key: key_str,
+                    escaped: false,
+                });
             } else {
-                end
-            };
-            if compact {
-                emit_value(json, val_start, child_end, child, ctx, out)?;
-            } else {
-                ctx.depth += 1;
-                emit_value(json, val_start, child_end, child, ctx, out)?;
-                ctx.depth -= 1;
+                emit_kept_member(
+                    json,
+                    key_open,
+                    key_inner_end,
+                    val_start,
+                    end,
+                    child,
+                    wrote,
+                    ctx,
+                    out,
+                )?;
+                wrote += 1;
             }
-            wrote += 1;
             remaining.remove(key_str);
 
             if remaining.is_empty() {
@@ -1399,6 +1505,18 @@ fn emit_object_selective(
                 pos += 1;
             }
         } else {
+            if let Some(sel_key) = escaped_selected_key(sel, key_on_wire) {
+                if remaining.contains(sel_key) {
+                    held.get_or_insert_with(Vec::new).push(HeldMember {
+                        key_open,
+                        key_inner_end,
+                        val_start,
+                        child: &sel.fields[sel_key],
+                        sel_key,
+                        escaped: true,
+                    });
+                }
+            }
             let val_end = skip_value_smart(json, val_start, ctx.index)?;
             pos = skip_whitespace(json, val_end);
             if pos < json.len() && json[pos] == b',' {
@@ -1411,6 +1529,27 @@ fn emit_object_selective(
                     msg: "Unclosed object in project",
                 });
             }
+        }
+    }
+
+    if let Some(held) = held {
+        for m in held {
+            // An escaped match counts only when no key matched the name byte for byte.
+            if m.escaped && !remaining.contains(m.sel_key) {
+                continue;
+            }
+            emit_kept_member(
+                json,
+                m.key_open,
+                m.key_inner_end,
+                m.val_start,
+                end,
+                m.child,
+                wrote,
+                ctx,
+                out,
+            )?;
+            wrote += 1;
         }
     }
 
@@ -1439,19 +1578,38 @@ fn emit_object_preserve(
     };
 
     let mut kept: Vec<(&Member<'_>, &SelectExpr)> = Vec::new();
+    // Selected keys matched byte for byte; an escaped spelling only stands in
+    // for a selected key that no member spells that way.
+    let mut exact: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut escaped: Vec<(&Member<'_>, &str, &SelectExpr)> = Vec::new();
     for m in &members {
         let key_str = std::str::from_utf8(m.key_on_wire).map_err(|_| Error::InvalidJsonSyntax {
             pos: m.key_span.0,
             msg: "Object key is not UTF-8",
         })?;
         if let Some(child) = sel.fields.get(key_str) {
+            exact.insert(key_str);
             kept.push((m, child));
+        } else if let Some(sel_key) = escaped_selected_key(sel, m.key_on_wire) {
+            escaped.push((m, sel_key, &sel.fields[sel_key]));
         }
+    }
+    if !escaped.is_empty() {
+        for (m, sel_key, child) in escaped {
+            if !exact.contains(sel_key) {
+                kept.push((m, child));
+            }
+        }
+        kept.sort_by_key(|(m, _)| m.member_start);
     }
 
     if ctx.plan.missing == MissingPolicy::Error {
         for key in sel.fields.keys() {
-            if !members.iter().any(|m| m.key_on_wire == key.as_bytes()) {
+            let found = exact.contains(key.as_str())
+                || kept
+                    .iter()
+                    .any(|(m, _)| crate::key_eq::escaped_key_is(m.key_on_wire, key.as_bytes()));
+            if !found {
                 return Err(Error::PathNotFound);
             }
         }

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `project_paths` field lists (and plans from `ProjectPlan::from_paths`) keep keys
+  written with escapes by their plain spelling, as path lookups do: `project_paths`
+  on `{"\\u0061": 1}` with `["a"]` now gives `{"\\u0061":1}` instead of `{}`.
+  A key that matches byte for byte still wins. Compact, PreserveSource, Pretty,
+  indexed projection and `MissingPolicy::Error` all follow the same rule.
 - JMESPath compares values by what they mean, not by how they are written.
   `==`, `!=`, `<` and the like, `contains`, `sort`, `sort_by`, `max`, `min`, `max_by`,
   `min_by` and `group_by` treat `"caf\u00e9"` and `"café"` as the same text, `1` and
