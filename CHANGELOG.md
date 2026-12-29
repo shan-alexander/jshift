@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on `{"\\u0061": 1}` with `["a"]` now gives `{"\\u0061":1}` instead of `{}`.
   A key that matches byte for byte still wins. Compact, PreserveSource, Pretty,
   indexed projection and `MissingPolicy::Error` all follow the same rule.
+  With `MissingPolicy::Error`, repeated escaped spellings of one selected key
+  count as that one key.
 - Deep JSON paths in `find_value`, `mutate_value` and `IndexedDocument::find`
   no longer recurse on path length, so arbitrarily deep paths cannot overflow the
   stack.

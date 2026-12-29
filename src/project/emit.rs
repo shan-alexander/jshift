@@ -380,15 +380,16 @@ fn resolve_focus_idx(
         SelectExpr::Object(obj) if obj.len() == 1 => {
             let key = obj.keys().next().unwrap();
             let child = obj.get(key).unwrap();
-            let (s, e) = match find_object_value_span_idx(json, start, end, key.as_bytes(), index) {
+            let (s, e) = match find_object_value_span_idx(
+                json,
+                start,
+                end,
+                key.as_bytes(),
+                Some(key),
+                index,
+            ) {
                 Ok(x) => x,
-                Err(Error::PathNotFound) => {
-                    match find_escaped_object_value_span(json, start, end, key, index) {
-                        Some(x) => x,
-                        None => return Ok(None),
-                    }
-                }
-                Err(Error::TypeMismatch { .. }) => return Ok(None),
+                Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
@@ -421,9 +422,9 @@ fn resolve_focus_idx(
 
 /// Value span of the member whose on-wire key is `key`.
 ///
-/// With `logical` set (a JMESPath field name), a member whose escaped key
-/// decodes to it is used when no key matches byte for byte, as for path
-/// lookups. `None` keeps the match byte-for-byte.
+/// With `logical` set (a JMESPath field name or a `project_paths` key), a
+/// member whose escaped key decodes to it is used when no key matches byte for
+/// byte, as for path lookups. `None` keeps the match byte-for-byte.
 fn find_object_value_span_idx(
     json: &[u8],
     start: usize,
@@ -576,17 +577,12 @@ fn resolve_focus_start_idx(
         SelectExpr::Object(obj) if obj.len() == 1 => {
             let key = obj.keys().next().unwrap();
             let child = obj.get(key).unwrap();
-            let s = match find_object_value_start(json, start, end, key.as_bytes(), None, index) {
-                Ok(s) => s,
-                Err(Error::PathNotFound) => {
-                    match find_escaped_object_value_span(json, start, end, key, index) {
-                        Some((s, _)) => s,
-                        None => return Ok(None),
-                    }
-                }
-                Err(Error::TypeMismatch { .. }) => return Ok(None),
-                Err(e) => return Err(e),
-            };
+            let s =
+                match find_object_value_start(json, start, end, key.as_bytes(), Some(key), index) {
+                    Ok(s) => s,
+                    Err(Error::PathNotFound) | Err(Error::TypeMismatch { .. }) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
             if matches!(child, SelectExpr::Identity | SelectExpr::Current) {
                 Ok(Some(s))
             } else {
@@ -1375,31 +1371,6 @@ fn escaped_selected_key<'s>(sel: &'s ObjectSelect, wire: &[u8]) -> Option<&'s st
         .map(String::as_str)
 }
 
-/// Value span of the first member whose escaped key decodes to `logical`,
-/// ignoring byte-for-byte matches (the caller already looked for those).
-fn find_escaped_object_value_span(
-    json: &[u8],
-    start: usize,
-    end: usize,
-    logical: &str,
-    index: Option<&IndexedDocument<'_>>,
-) -> Option<(usize, usize)> {
-    let start = skip_whitespace(json, start);
-    if start >= json.len() || json[start] != b'{' {
-        return None;
-    }
-    if let Some(doc) = index {
-        if let Some(oi) = doc.object_index_at_open(start) {
-            return oi.get(logical.as_bytes());
-        }
-    }
-    let (_, members, _) = collect_object_members(json, start, end).ok()?;
-    members
-        .iter()
-        .find(|m| crate::key_eq::escaped_key_is(m.key_on_wire, logical.as_bytes()))
-        .map(|m| (m.val_start, m.val_end))
-}
-
 /// One kept member of a keep-list object, waiting to be written.
 ///
 /// Only used once a key written with escapes may stand in for a selected key:
@@ -1584,8 +1555,9 @@ fn emit_object_selective(
         }
     }
 
+    let mut used_escaped = false;
     if let Some(held) = held {
-        for m in held {
+        for m in &held {
             // An escaped match counts only when no key matched the name byte for byte.
             if m.escaped && !remaining.contains(m.sel_key) {
                 continue;
@@ -1602,11 +1574,27 @@ fn emit_object_selective(
                 out,
             )?;
             wrote += 1;
+            if m.escaped {
+                used_escaped = true;
+            }
+        }
+        if missing_err && used_escaped {
+            for m in held {
+                remaining.remove(m.sel_key);
+            }
         }
     }
 
-    if missing_err && wrote != total_keep {
-        return Err(Error::PathNotFound);
+    if missing_err {
+        // Repeated escaped spellings satisfy only one selected key.
+        let missing = if used_escaped {
+            !remaining.is_empty()
+        } else {
+            wrote != total_keep
+        };
+        if missing {
+            return Err(Error::PathNotFound);
+        }
     }
     emit_close_object(ctx, out)?;
     Ok(())
