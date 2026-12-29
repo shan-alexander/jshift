@@ -84,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as path lookups already did: `a`, `a.b`, `{x: a}`, `[a, b]`, projections and filters
   now read `{"\u0061": 1}`. A key that matches byte for byte still wins, then the
   first escaped one. `project_paths` field lists still match byte for byte.
+- JMESPath multi-select objects such as `{x: a, y: b}` use the first value of a
+  repeated key, as single field access and indexed projection do, and count that
+  key once. A repeated key used to replace the first value and stop the scan too
+  early, so later fields that exist came out as `null` (or `PathNotFound` with
+  `MissingPolicy::Error`).
 
 ### Performance
 - JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:
