@@ -86,6 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first escaped one. `project_paths` field lists still match byte for byte.
 
 ### Performance
+- Building a structural index classifies 64 bytes at a time, and building array
+  and object side-tables (and iterating indexed arrays) continues from the previous
+  position in that index instead of searching it again for every element. The
+  indexes and errors are unchanged.
 - JMESPath `sort_by` no longer compares every pair of keys before sorting (3,000 rows:
   54 ms to 2.3 ms), and `sort` reads each value once (20,000 numbers: 27 ms to 5 ms).
 - `merge_patch` and `merge_object_shallow` scan each object once and move each byte

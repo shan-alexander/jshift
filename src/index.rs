@@ -120,6 +120,17 @@ impl StructuralIndex {
 
 /// Build a document-wide Stage-1 structural index (safe).
 pub fn build_structural_index(json: &[u8]) -> Result<StructuralIndex, Error> {
+    if json.len() >= 128 {
+        if let Some(structurals) = crate::skip_blocks::structural_offsets(json) {
+            return Ok(StructuralIndex { structurals });
+        }
+    }
+    build_structural_index_scalar(json)
+}
+
+/// Byte-by-byte reference builder. Short inputs and inputs that end in an error
+/// use it, so errors stay identical to the original scan.
+fn build_structural_index_scalar(json: &[u8]) -> Result<StructuralIndex, Error> {
     let mut structurals = Vec::new();
     let mut i = 0usize;
     let len = json.len();
@@ -511,9 +522,13 @@ impl<'a> IndexedDocument<'a> {
             .lookup_array(array_path)
             .map(|(_, t)| t)
             .ok_or(Error::PathNotFound)?;
+        let mut cursor = self
+            .structural
+            .as_ref()
+            .map(|index| StructuralCursor { index, next: None });
         for i in 0..table.len() {
             let start = table.element_start(i).unwrap();
-            let end = skip_value_maybe_structural(self.json, start, self.structural.as_ref())?;
+            let end = skip_value_cursor(self.json, start, &mut cursor)?;
             f(i, &self.json[start..end])?;
         }
         Ok(())
@@ -647,6 +662,7 @@ pub fn build_array_index(
         });
     }
 
+    let mut cursor = structural.map(|index| StructuralCursor { index, next: None });
     loop {
         if pos >= json.len() {
             return Err(Error::InvalidJsonSyntax {
@@ -661,7 +677,7 @@ pub fn build_array_index(
             });
         }
         element_starts.push(pos as u32);
-        pos = skip_value_maybe_structural(json, pos, structural)?;
+        pos = skip_value_cursor(json, pos, &mut cursor)?;
         pos = skip_whitespace(json, pos);
         if pos >= json.len() {
             return Err(Error::InvalidJsonSyntax {
@@ -727,6 +743,7 @@ pub fn build_object_key_index(
         });
     }
 
+    let mut cursor = structural.map(|index| StructuralCursor { index, next: None });
     loop {
         pos = skip_whitespace(json, pos);
         if pos >= json.len() {
@@ -763,7 +780,7 @@ pub fn build_object_key_index(
         pos += 1;
         pos = skip_whitespace(json, pos);
         let val_start = pos;
-        let val_end = skip_value_maybe_structural(json, val_start, structural)?;
+        let val_end = skip_value_cursor(json, val_start, &mut cursor)?;
         if val_start > u32::MAX as usize || val_end > u32::MAX as usize {
             return Err(Error::InvalidJsonSyntax {
                 pos: val_start,
@@ -800,6 +817,8 @@ pub fn build_object_key_index(
     }
 }
 
+/// Reference implementation retained to check the sequential cursor in tests.
+#[cfg(test)]
 fn skip_value_maybe_structural(
     json: &[u8],
     pos: usize,
@@ -819,6 +838,80 @@ fn skip_value_maybe_structural(
         }
     }
     skip_value(json, pos)
+}
+
+/// Sequential cursor over a structural index, used while building side-tables.
+/// Consecutive members are skipped in order, so most lookups only move a little
+/// way forward instead of searching the whole index again.
+struct StructuralCursor<'a> {
+    index: &'a StructuralIndex,
+    next: Option<usize>,
+}
+
+impl StructuralCursor<'_> {
+    fn locate(&self, target: usize) -> Option<usize> {
+        let entries = &self.index.structurals;
+        if let Some(start) = self.next {
+            let behind = start > 0 && entries[start - 1] as usize >= target;
+            if !behind && target <= u32::MAX as usize {
+                let rest = &entries[start..];
+                let near = &rest[..rest.len().min(16)];
+                for (i, &e) in near.iter().enumerate() {
+                    if e as usize >= target {
+                        return Some(start + i);
+                    }
+                }
+                let far = &rest[near.len()..];
+                let i = far.partition_point(|&e| (e as usize) < target);
+                let found = start + near.len() + i;
+                return (found < entries.len()).then_some(found);
+            }
+        }
+        self.index.first_at_or_after(target)
+    }
+
+    fn skip(&mut self, json: &[u8], pos: usize) -> Result<usize, Error> {
+        let pos = skip_whitespace(json, pos);
+        if pos >= json.len() || !matches!(json[pos], b'{' | b'[') {
+            return skip_value(json, pos);
+        }
+        let mut depth = 1isize;
+        if let Some(si) = self.locate(pos + 1) {
+            for (i, &off) in self.index.structurals[si..].iter().enumerate() {
+                let off = off as usize;
+                let Some(&c) = json.get(off) else {
+                    break;
+                };
+                match c {
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            self.next = Some(si + i + 1);
+                            return Ok(off + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(Error::InvalidJsonSyntax {
+            pos,
+            msg: "Unclosed container (structural index)",
+        })
+    }
+}
+
+#[inline]
+fn skip_value_cursor(
+    json: &[u8],
+    pos: usize,
+    cursor: &mut Option<StructuralCursor<'_>>,
+) -> Result<usize, Error> {
+    match cursor {
+        Some(c) => c.skip(json, pos),
+        None => skip_value(json, pos),
+    }
 }
 
 fn path_to_owned(path: &[PathSegment]) -> Vec<OwnedPathSegment> {
@@ -970,5 +1063,178 @@ mod tests {
         })
         .unwrap();
         assert_eq!(n, 4);
+    }
+    #[test]
+    fn block_structural_index_matches_scalar() {
+        let alphabet = br#"{}[]:,"\ abc123x"#;
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let check = |json: &[u8]| {
+            let want = build_structural_index_scalar(json);
+            assert_eq!(
+                build_structural_index(json),
+                want,
+                "input {:?}",
+                String::from_utf8_lossy(json)
+            );
+            if json.len() >= 128 {
+                match crate::skip_blocks::structural_offsets(json) {
+                    Some(got) => assert_eq!(Ok(StructuralIndex { structurals: got }), want),
+                    None => assert!(want.is_err()),
+                }
+            }
+        };
+
+        for len in 0..300 {
+            for _ in 0..4 {
+                let json: Vec<u8> = (0..len)
+                    .map(|_| alphabet[(next() as usize) % alphabet.len()])
+                    .collect();
+                check(&json);
+            }
+        }
+
+        // Quotes, escapes and long strings at every position around block boundaries.
+        for pad in 0..200 {
+            for slashes in 0..5 {
+                let mut json = vec![b' '; pad];
+                json.extend(std::iter::repeat_n(b'\\', slashes));
+                json.push(b'"');
+                json.extend(std::iter::repeat_n(b'x', pad % 137));
+                json.extend(std::iter::repeat_n(b'\\', slashes));
+                json.extend_from_slice(b"\",[1,{\"k\":\"a,b\"}],");
+                json.extend(std::iter::repeat_n(b' ', 130));
+                check(&json);
+                json.truncate(pad + slashes + 1 + pad % 137);
+                check(&json);
+            }
+        }
+        check(&[0xff; 256]);
+    }
+
+    #[test]
+    fn block_structural_index_handles_escapes_after_long_string_blocks() {
+        for slashes in 0..5 {
+            for suffix in [
+                &b"\",\\\",x\","[..],
+                &b"\\\","[..],
+                &b"x\","[..],
+                &b"\""[..],
+                &b""[..],
+            ] {
+                let mut json = vec![b'['];
+                json.resize(63, b' ');
+                json.push(b'"');
+                json.resize(128 - slashes, b'x');
+                json.extend(std::iter::repeat_n(b'\\', slashes));
+                json.extend_from_slice(suffix);
+                json.extend(std::iter::repeat_n(b' ', 150));
+                json.push(b']');
+                let want = build_structural_index_scalar(&json);
+                assert_eq!(build_structural_index(&json), want, "input {:?}", json);
+                match crate::skip_blocks::structural_offsets(&json) {
+                    Some(got) => assert_eq!(Ok(StructuralIndex { structurals: got }), want),
+                    None => assert!(want.is_err()),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn side_table_cursor_matches_independent_skips() {
+        let mut json = String::from(r#"{"lead":[0,1],"a":["#);
+        let mut object = String::from(r#"{"lead":[0,1],"a":{"#);
+        for i in 0..300 {
+            if i > 0 {
+                json.push(',');
+                object.push(',');
+            }
+            let value = match i % 7 {
+                0 => "12".to_string(),
+                1 => r#""text, [x]""#.to_string(),
+                2 => "[]".to_string(),
+                3 => "{}".to_string(),
+                4 => format!("{{\"k\":[{i},[{i}]]}}"),
+                5 => "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]".to_string(),
+                _ => "null".to_string(),
+            };
+            json.push_str(&format!(" \n{value}"));
+            object.push_str(&format!("\"k{i}\": {value}"));
+        }
+        json.push_str("]}");
+        object.push_str("}}");
+
+        let bytes = json.as_bytes();
+        let st = build_structural_index(bytes).unwrap();
+        let path = parse_path("a");
+        let array = build_array_index(bytes, &path, Some(&st)).unwrap();
+
+        let (start, _) = find_value_offsets(bytes, &path).unwrap();
+        let mut pos = skip_whitespace(bytes, start + 1);
+        let mut expected = Vec::new();
+        while bytes[pos] != b']' {
+            expected.push(pos as u32);
+            pos = skip_whitespace(
+                bytes,
+                skip_value_maybe_structural(bytes, pos, Some(&st)).unwrap(),
+            );
+            if bytes[pos] == b',' {
+                pos = skip_whitespace(bytes, pos + 1);
+            }
+        }
+        assert_eq!(array.starts(), expected.as_slice());
+
+        let obytes = object.as_bytes();
+        let ost = build_structural_index(obytes).unwrap();
+        let indexed = build_object_key_index(obytes, &path, Some(&ost)).unwrap();
+        assert_eq!(indexed.len(), 300);
+        for i in 0..300 {
+            let key = format!("k{i}");
+            let needle = format!("\"{key}\": ");
+            let at = object.find(&needle).unwrap() + needle.len();
+            let end = skip_value_maybe_structural(obytes, at, Some(&ost)).unwrap();
+            assert_eq!(indexed.get(key.as_bytes()), Some((at, end)));
+        }
+
+        // The cursor also handles moving backwards and jumping far ahead.
+        let mut cursor = StructuralCursor {
+            index: &st,
+            next: None,
+        };
+        for &i in &[0usize, 10, 299, 4, 5, 200, 3, 150, 299, 0] {
+            let at = expected[i] as usize;
+            assert_eq!(
+                cursor.skip(bytes, at),
+                skip_value_maybe_structural(bytes, at, Some(&st))
+            );
+        }
+
+        // An index from another buffer keeps the original errors.
+        let shorter = &bytes[..bytes.len() / 2];
+        let mut cursor = StructuralCursor {
+            index: &st,
+            next: None,
+        };
+        for &at in &[0usize, start, expected[4] as usize] {
+            assert_eq!(
+                cursor.skip(shorter, at),
+                skip_value_maybe_structural(shorter, at, Some(&st))
+            );
+        }
+        let unclosed = b"[[1,2],[3,4]";
+        let ust = build_structural_index(unclosed).unwrap();
+        let mut cursor = StructuralCursor {
+            index: &ust,
+            next: None,
+        };
+        assert_eq!(
+            cursor.skip(unclosed, 0),
+            skip_value_maybe_structural(unclosed, 0, Some(&ust))
+        );
     }
 }
