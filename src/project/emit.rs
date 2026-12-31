@@ -3233,16 +3233,16 @@ fn emit_multi_hash_fields_one_pass(
 ) -> Result<(), Error> {
     use std::collections::HashMap;
 
-    // on-wire key bytes → (field name, output slot indices); the same source
-    // field can map to several outputs.
-    let mut want: HashMap<Vec<u8>, (&str, Vec<usize>)> = HashMap::with_capacity(fields.len());
+    // on-wire key bytes → (field name, output slot indices, found byte for byte);
+    // the same source field can map to several outputs.
+    let mut want: HashMap<Vec<u8>, (&str, Vec<usize>, bool)> = HashMap::with_capacity(fields.len());
     for (i, f) in fields.iter().enumerate() {
         let name = match &f.expr {
             SelectExpr::Field(k) | SelectExpr::FieldQuoted(k) => k.as_str(),
             _ => unreachable!("caller guarantees pure Field/FieldQuoted"),
         };
         want.entry(escape_json_key(name).into_bytes())
-            .or_insert_with(|| (name, Vec::new()))
+            .or_insert_with(|| (name, Vec::new(), false))
             .1
             .push(i);
     }
@@ -3262,7 +3262,7 @@ fn emit_multi_hash_fields_one_pass(
     // O(k) via object key map when this object was indexed.
     if let Some(doc) = ctx.index {
         if let Some(oi) = doc.object_index_at_open(obj_start) {
-            for (wire, (name, idxs)) in &want {
+            for (wire, (name, idxs, _)) in &want {
                 let span = oi
                     .get_exact(wire)
                     .or_else(|| oi.get_decoded(name.as_bytes()));
@@ -3304,15 +3304,20 @@ fn emit_multi_hash_fields_one_pass(
         pos = skip_whitespace(json, pos);
         let vs = pos;
         let ve = skip_value_smart(json, vs, ctx.index)?;
-        if let Some((_, idxs)) = want.get(key_on_wire) {
-            for &i in idxs {
-                spans[i] = Some((vs, ve));
+        if let Some((_, idxs, exact)) = want.get_mut(key_on_wire) {
+            // The first byte-for-byte match wins and counts once. It replaces an
+            // earlier match found by decoding escapes; later duplicates are ignored.
+            if !*exact {
+                for &i in idxs.iter() {
+                    spans[i] = Some((vs, ve));
+                }
+                *exact = true;
+                remaining -= 1;
             }
-            remaining -= 1;
         } else if memchr::memchr(b'\\', key_on_wire).is_some() {
             // Written with escapes: fill fields still unset whose name it decodes
             // to. A later byte-for-byte match overwrites this, as in path lookups.
-            for (name, idxs) in want.values() {
+            for (name, idxs, _) in want.values() {
                 if crate::key_eq::escaped_key_is(key_on_wire, name.as_bytes()) {
                     for &i in idxs {
                         spans[i].get_or_insert((vs, ve));
