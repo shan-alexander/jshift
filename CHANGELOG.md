@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Reading an array into `Vec<T>` with `FromJsonSlice` refuses a comma after the
+  last element (`[1,2,]`) and refuses bytes other than whitespace after the
+  closing `]` (`[1,2] [3]`). It used to ignore those and return the elements read
+  so far.
+
 ## [0.8.0] - 2026-12-30
 
 Strict mode, escaped-key lookups, stack-safety and JSON-validity fixes, and
