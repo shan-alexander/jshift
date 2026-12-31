@@ -129,3 +129,99 @@ pub(crate) fn close_from(json: &[u8], from: usize, mut depth: usize) -> Option<u
     }
     None
 }
+
+/// Collect structural offsets in blocks of 64 bytes.
+///
+/// Unlike `close_from`, a backslash escapes the next byte only inside a string.
+/// Returns `None` when a string is not closed or the input is too large for this
+/// path; the caller then runs the scalar builder, which reports the exact error.
+pub(crate) fn structural_offsets(json: &[u8]) -> Option<Vec<u32>> {
+    if json.len() as u64 > u64::from(u32::MAX) + 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut in_string = 0u64;
+    let mut carry = false;
+    let mut at = 0usize;
+    let mut tail = [0u8; BLOCK];
+
+    while at < json.len() {
+        let block: &[u8; BLOCK];
+        let valid: u64;
+        if let Some(chunk) = json[at..].first_chunk::<BLOCK>() {
+            block = chunk;
+            valid = u64::MAX;
+        } else {
+            let rest = &json[at..];
+            tail[..rest.len()].copy_from_slice(rest);
+            block = &tail;
+            valid = (1u64 << rest.len()) - 1;
+        }
+
+        let mut class = [0u8; BLOCK];
+        for (o, &c) in class.iter_mut().zip(block) {
+            let structural = matches!(c, b'{' | b'}' | b'[' | b']' | b':' | b',');
+            *o = u8::from(c == b'"') | (u8::from(c == b'\\') << 1) | (u8::from(structural) << 2);
+        }
+        let mut quote = 0u64;
+        let mut backslash = 0u64;
+        let mut structural = 0u64;
+        for (i, word) in class.chunks_exact(8).enumerate() {
+            let w = u64::from_le_bytes(word.try_into().unwrap_or_default());
+            let gather = |bit: u32| (((w >> bit) & LOW_BITS).wrapping_mul(GATHER) >> 56) << (8 * i);
+            quote |= gather(0);
+            backslash |= gather(1);
+            structural |= gather(2);
+        }
+
+        let carried = u64::from(carry);
+        carry = false;
+        // The last byte of a block escapes the first byte of the next one.
+        quote &= !carried;
+        if backslash != 0 {
+            let initial = in_string != 0;
+            let mut bs = backslash & !carried;
+            while bs != 0 {
+                let i = bs.trailing_zeros();
+                let bit = 1u64 << i;
+                bs &= !bit;
+                let before = quote & (bit - 1);
+                let inside = initial ^ (before.count_ones() & 1 != 0);
+                if inside {
+                    if i == 63 {
+                        carry = true;
+                    } else {
+                        let next = bit << 1;
+                        bs &= !next;
+                        quote &= !next;
+                    }
+                }
+            }
+        }
+
+        let started_in_string = in_string != 0;
+        let strings = prefix_xor(quote) ^ in_string;
+        in_string = (strings >> 63).wrapping_neg();
+        let mut found = structural & !strings & valid;
+        while found != 0 {
+            let bit = found.trailing_zeros() as usize;
+            out.push((at + bit) as u32);
+            found &= found - 1;
+        }
+        at += BLOCK;
+
+        // A whole block inside one string: jump to its closing quote, which is
+        // much faster than classifying every block of a long string.
+        if started_in_string && quote == 0 && at < json.len() {
+            // find_string_end expects an unescaped starting byte.
+            let search = if carry { at + 1 } else { at };
+            at = crate::scan::find_string_end(json, search).ok()? + 1;
+            in_string = 0;
+            carry = false;
+        }
+    }
+    if in_string != 0 {
+        return None;
+    }
+    Some(out)
+}
