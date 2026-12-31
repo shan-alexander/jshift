@@ -1453,7 +1453,6 @@ fn emit_object_selective(
 
     let mut remaining: std::collections::HashSet<&str> = sel.fields.keys().map(|s| s.as_str()).collect();
     let missing_err = ctx.plan.missing == MissingPolicy::Error;
-    let total_keep = remaining.len();
 
     out.emit_byte(b'{')?;
     let mut wrote = 0usize;
@@ -1555,7 +1554,6 @@ fn emit_object_selective(
         }
     }
 
-    let mut used_escaped = false;
     if let Some(held) = held {
         for m in &held {
             // An escaped match counts only when no key matched the name byte for byte.
@@ -1574,27 +1572,21 @@ fn emit_object_selective(
                 out,
             )?;
             wrote += 1;
-            if m.escaped {
-                used_escaped = true;
-            }
         }
-        if missing_err && used_escaped {
+        if missing_err {
+            // Every held member matches a selected key, either byte for byte or
+            // after decoding escapes. Record it only after emission decides
+            // whether an exact match overrides an escaped one.
             for m in held {
                 remaining.remove(m.sel_key);
             }
         }
     }
 
-    if missing_err {
-        // Repeated escaped spellings satisfy only one selected key.
-        let missing = if used_escaped {
-            !remaining.is_empty()
-        } else {
-            wrote != total_keep
-        };
-        if missing {
-            return Err(Error::PathNotFound);
-        }
+    // Repeated members satisfy only one selected key, so check which selected
+    // keys were found rather than counting the members written.
+    if missing_err && !remaining.is_empty() {
+        return Err(Error::PathNotFound);
     }
     emit_close_object(ctx, out)?;
     Ok(())
