@@ -27,6 +27,19 @@ use crate::scan::{skip_value, skip_whitespace};
 /// assert_eq!(u8::from_json_slice(b"+5"), None);
 /// assert_eq!(u8::from_json_slice(b"300"), None);
 /// ```
+///
+/// # Arrays
+/// For `Vec<T>`, the slice must be one JSON array, with only JSON whitespace
+/// (` `, tab, line feed, carriage return) before and after it. Elements are
+/// separated by single commas; a comma after the last element is refused.
+///
+/// ```
+/// use jshift::FromJsonSlice;
+///
+/// assert_eq!(Vec::<u8>::from_json_slice(b" [1, 2]\n"), Some(vec![1, 2]));
+/// assert_eq!(Vec::<u8>::from_json_slice(b"[1, 2,]"), None);
+/// assert_eq!(Vec::<u8>::from_json_slice(b"[1, 2] [3]"), None);
+/// ```
 pub trait FromJsonSlice: Sized {
     /// Attempts to parse an instance of `Self` from the provided raw JSON byte slice.
     fn from_json_slice(slice: &[u8]) -> Option<Self>;
@@ -113,12 +126,19 @@ impl<T: FromJsonSlice> FromJsonSlice for Vec<T> {
                 return None;
             }
             if slice[pos] == b',' {
-                pos += 1;
+                pos = skip_whitespace(slice, pos + 1);
+                // A comma must be followed by another element.
+                if slice.get(pos) == Some(&b']') {
+                    return None;
+                }
             } else if slice[pos] == b']' {
                 // Handled in next loop iteration
             } else {
                 return None;
             }
+        }
+        if skip_whitespace(slice, pos + 1) != slice.len() {
+            return None;
         }
         Some(vec)
     }
