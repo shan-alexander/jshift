@@ -37,13 +37,13 @@
 //! [`project_each`] / [`project_jsonl_write`] (no giant output array).
 //!
 //! ```toml
-//! jshift = { version = "0.7", features = ["derive"] }
+//! jshift = { version = "0.8", features = ["derive"] }
 //! # core only (no proc-macros):
-//! jshift = { version = "0.7", default-features = false }
+//! jshift = { version = "0.8", default-features = false }
 //! # axum extractors / serde bridge:
-//! jshift = { version = "0.7", features = ["axum", "serde"] }
+//! jshift = { version = "0.8", features = ["axum", "serde"] }
 //! # bulk array project with rayon:
-//! jshift = { version = "0.7", features = ["parallel"] }
+//! jshift = { version = "0.8", features = ["parallel"] }
 //! ```
 //!
 //! Measurement: Criterion (`benches/`), RSS (`scripts/measure_rss.sh`), dhat/heaptrack

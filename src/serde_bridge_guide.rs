@@ -6,7 +6,7 @@
 //! Enable:
 //!
 //! ```toml
-//! jshift = { version = "0.7", features = ["derive", "serde"] }
+//! jshift = { version = "0.8", features = ["derive", "serde"] }
 //! ```
 //!
 //! Related APIs: [`AsJshiftView`](crate::AsJshiftView)(crate::AsJshiftView),

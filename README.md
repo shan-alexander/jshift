@@ -319,7 +319,7 @@ cargo run --release --example flatten_50mb_bench --features "derive,serde"
 ### Ecosystem bridges (0.7)
 
 ```toml
-jshift = { version = "0.7", features = ["derive", "serde", "axum"] }
+jshift = { version = "0.8", features = ["derive", "serde", "axum"] }
 ```
 
 | Feature | API | Role |

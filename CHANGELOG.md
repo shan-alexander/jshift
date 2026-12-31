@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+Strict mode, escaped-key lookups, stack-safety and JSON-validity fixes, and
+faster scans since 0.7.0.
+
 ### Fixed
 - `project_paths` field lists (and plans from `ProjectPlan::from_paths`) keep keys
   written with escapes by their plain spelling, as path lookups do: `project_paths`
@@ -81,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `object_key_wins`, `deny_unknown_keys*` and `validate_closed` treat `"\u0061"`
   and `"a"` as the same key. Duplicate checks now report such pairs, and closed
   validation accepts an allowed key written with escapes instead of failing with
-  `Decode`. Projection still compares keys byte for byte.
+  `Decode`.
 - The crate builds on its stated minimum, Rust 1.85, again: `let` chains in
   projection code are now nested `if`s.
 - `cargo clippy -- -D warnings` and `cargo doc` with `-D warnings` pass, with
@@ -90,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JMESPath field access finds keys written with escapes by their plain spelling,
   as path lookups already did: `a`, `a.b`, `{x: a}`, `[a, b]`, projections and filters
   now read `{"\u0061": 1}`. A key that matches byte for byte still wins, then the
-  first escaped one. `project_paths` field lists still match byte for byte.
+  first escaped one.
 - JMESPath multi-select objects such as `{x: a, y: b}` use the first value of a
   repeated key, as single field access and indexed projection do, and count that
   key once. A repeated key used to replace the first value and stop the scan too
@@ -129,11 +134,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A key written with escapes (`"\u0061"`) is now found by its plain spelling
   (`a`) by the path functions (find, mutate, delete, upsert, rename, merge),
   `MapView` and `IndexedDocument` path lookups, so upsert no longer adds a
-  duplicate next to it. A byte-for-byte match still wins. Not covered:
-  projection (`project*`, JMESPath), `ObjectIndex::get`,
-  `check_duplicate_keys*`, `validate_closed`.
+  duplicate next to it. A byte-for-byte match still wins. Projection, indexed
+  object lookup, duplicate-key checks and closed validation follow the same
+  escaped-key rule (see Fixed).
 - Docs: the default path functions now say that they do not validate and that
   they use the first of two duplicate keys.
+
+### Notes
+- Publish order: `jshift-derive` 0.8.0 first, then `jshift` 0.8.0.
+- Behavior changes vs 0.7.0 include stricter JSON number/escape reads, malformed
+  paths matching nothing, duplicate-key first-wins in indexed lookups, and
+  merge-patch last-value / all-or-nothing edits.
 
 ## [0.7.0] - 2026-07-22
 
@@ -491,7 +502,8 @@ are intentionally not patch-compatible.
 - Initial release: path-selective find/mutate on raw JSON bytes, object/array CRUD,
   `ToJsonBytes` / `FromJsonSlice`, and `#[derive(JsonMutatorSchema)]`.
 
-[Unreleased]: https://github.com/shan-alexander/jshift/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/shan-alexander/jshift/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/shan-alexander/jshift/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/shan-alexander/jshift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/shan-alexander/jshift/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/shan-alexander/jshift/compare/v0.4.2...v0.5.0

@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "jshift"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arrow",
  "axum",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "jshift-derive"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
