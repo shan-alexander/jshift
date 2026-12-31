@@ -1944,7 +1944,7 @@ fn emit_array_each_parallel(
     let _ = open;
     let n = ai.len();
     let threads = rayon::current_num_threads().max(1);
-    let chunk = (n + threads - 1) / threads;
+    let chunk = n.div_ceil(threads);
     let plan = ctx.plan;
     let index = ctx.index;
     let base_depth = ctx.depth;
