@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Compact and Pretty projections with `MissingPolicy::Error` now check that
+  every selected key was found, as PreserveSource does. Repeated keys no longer
+  hide a missing selected key, and no longer cause a false `PathNotFound` when
+  all selected keys are present.
+
 ## [0.8.0] - 2026-12-30
 
 Strict mode, escaped-key lookups, stack-safety and JSON-validity fixes, and
